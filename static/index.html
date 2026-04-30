@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SAP表通用上传平台</title>
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+    <div class="sidebar">
+        <div class="logo">
+            <img src="/static/LOGO.png" alt="LOGO" style="width:180px;max-width:100%;margin-bottom:6px;">
+            <div>SAP表通用上传平台</div>
+        </div>
+        <nav>
+            <a href="#" class="nav-link active" data-page="sync">数据同步</a>
+            <a href="#" class="nav-link" data-page="tables">表配置管理</a>
+            <a href="#" class="nav-link" data-page="query">数据查询</a>
+            <a href="#" class="nav-link" data-page="config">连接配置</a>
+            <a href="#" class="nav-link" data-page="clients">客户端管理</a>
+            <a href="#" class="nav-link" data-page="scheduler">定时任务</a>
+            <a href="#" class="nav-link" data-page="monitor">监控面板</a>
+        </nav>
+    </div>
+    <div class="main">
+        <div class="header"><span id="pageTitle">数据同步</span></div>
+        <div class="content">
+
+<!-- ── 数据同步 ───────────────────────────────────────────────────────────── -->
+<div id="page-sync" class="page active">
+    <div class="card">
+        <h3>数据同步</h3>
+        <div class="form-row">
+            <label>表配置：</label>
+            <select id="sync-config-id" style="width:320px;">
+                <option value="">请选择表配置</option>
+            </select>
+        </div>
+        <div class="form-row">
+            <label>客户端：</label>
+            <select id="sync-client-id" style="width:320px;">
+                <option value="">请选择客户端</option>
+            </select>
+        </div>
+        <div class="form-row">
+            <label></label>
+            <span class="collapsible-header" id="sync-advanced-toggle">▸ 高级选项</span>
+        </div>
+        <div class="collapsible-body" id="sync-advanced-body">
+            <div class="form-row">
+                <label>最大行数：</label>
+                <input type="number" id="sync-max-rows" value="0" min="0" max="200000" style="width:120px;">
+                <span style="font-size:12px;color:#888;margin-left:8px;">0 = 不限制</span>
+            </div>
+        </div>
+        <div class="form-row" style="margin-top:15px;">
+            <button class="btn-primary" id="btn-preview">预览数据</button>
+            <button class="btn-success" id="btn-upload" disabled>确认上传</button>
+        </div>
+        <div id="sync-msg" class="msg"></div>
+    </div>
+    <div class="card" id="sync-where-card" style="display:none;">
+        <h3>WHERE 条件预览</h3>
+        <div class="where-preview" id="sync-where-preview"></div>
+    </div>
+    <div class="card">
+        <h3>预览结果 <span id="preview-count" style="font-weight:normal;font-size:13px;color:#666;"></span></h3>
+        <div id="sync-result"><div class="empty">请先点击"预览数据"</div></div>
+    </div>
+</div>
+
+<!-- ── 表配置管理 ─────────────────────────────────────────────────────────── -->
+<div id="page-tables" class="page">
+    <div class="card">
+        <h3>添加 / 编辑表配置</h3>
+        <input type="hidden" id="tbl-edit-id">
+        <div class="form-row">
+            <label>配置名称：</label>
+            <input type="text" id="tbl-name" placeholder="如：会计凭证行项目" style="width:300px;">
+        </div>
+        <div class="form-row">
+            <label>SAP 表名：</label>
+            <input type="text" id="tbl-sap-table" placeholder="如：BSEG" style="width:200px;">
+        </div>
+        <div class="form-row">
+            <label>字段列表：</label>
+            <textarea id="tbl-fields" placeholder="每行一个字段名，如：&#10;BUKRS&#10;BELNR&#10;GJAHR&#10;BUZEI&#10;HKONT&#10;DMBTR" style="width:300px;height:140px;"></textarea>
+        </div>
+        <div class="form-row">
+            <label>WHERE 模板：</label>
+            <input type="text" id="tbl-where" placeholder="如：BUKRS = '{bukrs}' AND BLDAT >= '{date_from}' AND BLDAT <= '{date_to}'" style="width:500px;font-family:Consolas,monospace;">
+        </div>
+        <div class="form-row">
+            <label>目标表：</label>
+            <input type="text" id="tbl-target" placeholder="如：SAP_BSEG" style="width:200px;">
+        </div>
+        <div class="form-row">
+            <label>唯一键：</label>
+            <textarea id="tbl-keys" placeholder="每行一个字段名，如：&#10;BUKRS&#10;BELNR&#10;GJAHR&#10;BUZEI" style="width:200px;height:80px;"></textarea>
+        </div>
+        <div class="form-row">
+            <label>同步模式：</label>
+            <select id="tbl-sync-mode" style="width:150px;">
+                <option value="merge">MERGE (UPSERT)</option>
+                <option value="replace">REPLACE (DELETE+INSERT)</option>
+            </select>
+        </div>
+        <div class="form-row">
+            <label></label>
+            <label style="width:auto;"><input type="checkbox" id="tbl-enabled" checked style="width:auto;margin-right:6px;">启用</label>
+        </div>
+        <div class="form-row" style="margin-top:15px;">
+            <button class="btn-primary" id="btn-save-tbl">保存</button>
+            <button class="btn-secondary" id="btn-cancel-tbl" style="display:none;">取消编辑</button>
+        </div>
+        <div id="tbl-msg" class="msg"></div>
+    </div>
+    <div class="card">
+        <h3>表配置列表</h3>
+        <table>
+            <thead><tr>
+                <th>名称</th><th>SAP表</th><th>目标表</th><th>字段数</th><th>模式</th><th>状态</th><th>操作</th>
+            </tr></thead>
+            <tbody id="tbl-body"><tr><td colspan="7" class="empty">加载中...</td></tr></tbody>
+        </table>
+    </div>
+</div>
+
+<!-- ── 数据查询 ───────────────────────────────────────────────────────────── -->
+<div id="page-query" class="page">
+    <div class="card">
+        <h3>查询条件</h3>
+        <div class="form-row">
+            <label>目标表：</label>
+            <select id="query-table" style="width:280px;">
+                <option value="">请选择表</option>
+            </select>
+        </div>
+        <div class="query-form" id="query-fields-container">
+            <div class="qf-row" id="query-fields-row"></div>
+        </div>
+        <div class="form-row" style="margin-top:15px;">
+            <button class="btn-primary" id="btn-query">查询数据</button>
+            <button class="btn-success" id="btn-query-export" disabled>导出Excel</button>
+            <button class="btn-secondary" id="btn-query-clear" style="margin-left:10px;">清空条件</button>
+        </div>
+        <div id="query-msg" class="msg"></div>
+    </div>
+    <div class="card">
+        <h3>查询结果 <span id="query-count" style="font-weight:normal;font-size:13px;color:#666;"></span></h3>
+        <div id="query-result"><div class="empty">请选择表后输入条件查询</div></div>
+    </div>
+</div>
+
+<!-- ── 连接配置 ───────────────────────────────────────────────────────────── -->
+<div id="page-config" class="page">
+    <div class="card">
+        <h3>SAP 连接配置</h3>
+        <div class="form-row"><label>服务器：</label><input type="text" id="cfg-ashost"></div>
+        <div class="form-row"><label>系统编号：</label><input type="text" id="cfg-sysnr"></div>
+        <div class="form-row"><label>客户端号：</label><input type="text" id="cfg-client-num"></div>
+        <div class="form-row"><label>用户名：</label><input type="text" id="cfg-user"></div>
+        <div class="form-row"><label>密码：</label><input type="password" id="cfg-passwd"></div>
+        <div class="form-row"><label>语言：</label><input type="text" id="cfg-lang"></div>
+        <div class="form-row" style="margin-top:15px;">
+            <button class="btn-primary" id="btn-save-sap">保存</button>
+            <button class="btn-secondary" id="btn-test-sap">测试连接</button>
+        </div>
+        <div id="sap-test-result" class="test-result"></div>
+    </div>
+    <div class="card">
+        <h3>数据库配置</h3>
+        <div class="form-row"><label>服务器：</label><input type="text" id="cfg-dbhost"></div>
+        <div class="form-row"><label>数据库：</label><input type="text" id="cfg-dbname"></div>
+        <div class="form-row"><label>用户名：</label><input type="text" id="cfg-dbuid"></div>
+        <div class="form-row"><label>密码：</label><input type="password" id="cfg-dbpwd"></div>
+        <div class="form-row" style="margin-top:15px;">
+            <button class="btn-primary" id="btn-save-db">保存</button>
+            <button class="btn-secondary" id="btn-test-db">测试连接</button>
+        </div>
+        <div id="db-test-result" class="test-result"></div>
+    </div>
+    <div id="config-msg" class="msg"></div>
+</div>
+
+<!-- ── 客户端管理 ─────────────────────────────────────────────────────────── -->
+<div id="page-clients" class="page">
+    <div class="card">
+        <h3>添加 / 编辑客户端</h3>
+        <input type="hidden" id="client-edit-id">
+        <div class="form-row"><label>名称：</label><input type="text" id="client-name" placeholder="客户端名称"></div>
+        <div class="form-row"><label>客户端号：</label><input type="text" id="client-num" value="200"></div>
+        <div class="form-row"><label>用户名：</label><input type="text" id="client-user" value="HT035"></div>
+        <div class="form-row"><label>密码：</label><input type="password" id="client-passwd"></div>
+        <div class="form-row"><label>服务器：</label><input type="text" id="client-ashost" placeholder="如 192.168.10.10"></div>
+        <div class="form-row"><label>系统编号：</label><input type="text" id="client-sysnr" value="00"></div>
+        <div class="form-row"><label>语言：</label><input type="text" id="client-lang" value="ZH"></div>
+        <div class="form-row" style="margin-top:15px;">
+            <button class="btn-primary" id="btn-add-client">添加</button>
+            <button class="btn-secondary" id="btn-cancel-client" style="display:none;">取消编辑</button>
+        </div>
+        <div id="client-msg" class="msg"></div>
+    </div>
+    <div class="card">
+        <h3>客户端列表</h3>
+        <table>
+            <thead><tr>
+                <th>名称</th><th>服务器</th><th>客户端号</th><th>用户名</th><th>状态</th><th>操作</th>
+            </tr></thead>
+            <tbody id="clients-body"><tr><td colspan="6" class="empty">加载中...</td></tr></tbody>
+        </table>
+    </div>
+</div>
+
+<!-- ── 定时任务 ───────────────────────────────────────────────────────────── -->
+<div id="page-scheduler" class="page">
+    <div class="card">
+        <h3>新建 / 编辑定时任务</h3>
+        <input type="hidden" id="sched-edit-id">
+        <div class="form-row">
+            <label>任务名称：</label>
+            <input type="text" id="sched-name" placeholder="如：每日同步 BSEG" style="width:300px;">
+        </div>
+        <div class="form-row">
+            <label>表配置：</label>
+            <select id="sched-config-id" style="width:320px;">
+                <option value="">请选择表配置</option>
+            </select>
+        </div>
+        <div class="form-row">
+            <label>客户端：</label>
+            <select id="sched-client-id" style="width:320px;">
+                <option value="">请选择客户端</option>
+            </select>
+        </div>
+        <div class="form-row">
+            <label>执行频率：</label>
+            <select id="sched-type" style="width:150px;">
+                <option value="daily">每天</option>
+                <option value="weekly">每周</option>
+                <option value="monthly">每月</option>
+            </select>
+        </div>
+        <div class="form-row" id="sched-week-row" style="display:none;">
+            <label>星期：</label>
+            <select id="sched-weekday"><option value="mon">周一</option><option value="tue">周二</option><option value="wed">周三</option><option value="thu">周四</option><option value="fri">周五</option><option value="sat">周六</option><option value="sun">周日</option></select>
+        </div>
+        <div class="form-row" id="sched-month-row" style="display:none;">
+            <label>日期：</label>
+            <input type="number" id="sched-monthday" value="1" min="1" max="31" style="width:80px;">
+        </div>
+        <div class="form-row">
+            <label>执行时间：</label>
+            <input type="number" id="sched-hour" value="2" min="0" max="23" style="width:70px;"> :
+            <input type="number" id="sched-minute" value="0" min="0" max="59" style="width:70px;">
+        </div>
+        <div class="form-row">
+            <label></label>
+            <label style="width:auto;"><input type="checkbox" id="sched-enabled" checked style="width:auto;margin-right:6px;">启用</label>
+        </div>
+        <div class="form-row" style="margin-top:15px;">
+            <button class="btn-primary" id="btn-save-sched">保存</button>
+            <button class="btn-secondary" id="btn-cancel-sched" style="display:none;">取消编辑</button>
+        </div>
+        <div id="sched-msg" class="msg"></div>
+    </div>
+    <div class="card">
+        <h3>临时任务</h3>
+        <div class="form-row"><label>名称：</label><input type="text" id="once-name" placeholder="一次性任务" style="width:280px;"></div>
+        <div class="form-row"><label>表配置：</label><select id="once-config-id" style="width:320px;"><option value="">请选择</option></select></div>
+        <div class="form-row"><label>客户端：</label><select id="once-client-id" style="width:320px;"><option value="">请选择</option></select></div>
+        <div class="form-row"><label>执行时间：</label><input type="date" id="once-run-date"> <input type="number" id="once-run-hour" value="2" min="0" max="23" style="width:60px;"> : <input type="number" id="once-run-minute" value="0" min="0" max="59" style="width:60px;"></div>
+        <div class="form-row" style="margin-top:15px;"><button class="btn-primary" id="btn-once-submit">提交</button></div>
+        <div id="once-msg" class="msg"></div>
+    </div>
+    <div class="card">
+        <h3>临时任务列表 <button class="btn-secondary" id="btn-refresh-once" style="padding:2px 10px;font-size:12px;">刷新</button></h3>
+        <table><thead><tr><th>名称</th><th>客户端</th><th>执行时间</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody id="once-body"><tr><td colspan="5" class="empty">暂无</td></tr></tbody></table>
+    </div>
+    <div class="card">
+        <h3>定时任务列表</h3>
+        <table><thead><tr><th>名称</th><th>频率</th><th>时间</th><th>客户端</th><th>下次执行</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody id="sched-body"><tr><td colspan="7" class="empty">加载中...</td></tr></tbody></table>
+    </div>
+</div>
+
+<!-- ── 监控面板 ───────────────────────────────────────────────────────────── -->
+<div id="page-monitor" class="page">
+    <div class="stat-grid">
+        <div class="stat-card"><div class="value" id="stat-total">0</div><div class="label">总同步次数</div></div>
+        <div class="stat-card"><div class="value" id="stat-success">0</div><div class="label">成功次数</div></div>
+        <div class="stat-card"><div class="value" id="stat-fail">0</div><div class="label">失败次数</div></div>
+        <div class="stat-card"><div class="value" id="stat-records">0</div><div class="label">同步记录数</div></div>
+    </div>
+    <div class="card">
+        <h3>最近同步记录</h3>
+        <table><thead><tr><th>时间</th><th>客户端</th><th>目标表</th><th>记录数</th><th>状态</th></tr></thead>
+            <tbody id="log-body"><tr><td colspan="5" class="empty">暂无</td></tr></tbody></table>
+    </div>
+</div>
+
+        </div><!-- .content -->
+    </div><!-- .main -->
+
+    <!-- Upload Progress Modal -->
+    <div class="modal-overlay" id="progress-modal">
+        <div class="modal-box">
+            <h3 id="progress-title">上传进度</h3>
+            <div id="progress-phase" style="color:#666;font-size:14px;margin-bottom:15px;">准备中...</div>
+            <div class="progress-bar-wrap">
+                <div class="progress-bar-fill" id="progress-bar">0%</div>
+            </div>
+            <div style="margin-bottom:8px;font-size:13px;color:#888;">
+                已写入: <span id="progress-inserted" style="color:#4CAF50;font-weight:bold;">0</span> 条
+            </div>
+            <div id="progress-final-msg" style="display:none;margin-top:15px;padding:12px;border-radius:6px;font-size:14px;text-align:center;"></div>
+            <div style="text-align:right;margin-top:15px;">
+                <button id="progress-cancel-btn" style="padding:8px 24px;border:none;border-radius:6px;cursor:pointer;background:#f44336;color:#fff;font-size:14px;margin-right:10px;">取消上传</button>
+                <button id="progress-close-btn" style="padding:8px 24px;border:none;border-radius:6px;cursor:pointer;background:#ccc;color:#333;font-size:14px;">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Scheduler Log Modal -->
+    <div class="modal-overlay" id="sched-log-modal">
+        <div class="modal-box" style="width:700px;">
+            <h3>定时任务执行日志</h3>
+            <table style="font-size:13px;"><thead><tr><th>时间</th><th>成功</th><th>记录数</th><th>信息</th></tr></thead>
+                <tbody id="sched-log-body"><tr><td colspan="4" class="empty">暂无</td></tr></tbody></table>
+            <div style="text-align:right;margin-top:20px;">
+                <button onclick="document.getElementById('sched-log-modal').style.display='none'" style="padding:8px 24px;border:none;border-radius:6px;cursor:pointer;background:#ccc;color:#333;">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/app.js?v=1"></script>
+</body>
+</html>

@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+.venv/
+ENV/
+
+# SAPTableSync 运行时生成的文件（包含敏感信息）
+clients.json
+config.json
+table_configs.json
+scheduled_tasks.json
+sync_logs.json
+dev_rfc.log
+
+# 日志目录
+scheduled_task_logs/
+
+# 上传任务状态
+upload_tasks.json
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# SAP NW RFC SDK（体积大，从系统路径引用，不需要打包）
+# nwrfc*.*
+
+# Excel 等临时文件
+*.xlsx
+*.xls
+*.tmp
