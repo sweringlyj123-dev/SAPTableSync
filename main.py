@@ -2234,11 +2234,16 @@ async def rfc_export(req: RfcExportRequest):
     rows = table_data.get("rows", [])
 
     # 获取字段中文描述
-    field_descriptions = {}
+    # 优先级：用户在 RFC 配置中手动填写的描述 > SAP 端回查
+    # 对通用 RFC 来说（没有 QUERY_TABLE 等表名），SAP 端回查常常拿不到结果，
+    # 只能依赖用户在配置表单里填的 field_descriptions（与 UI 查询显示保持一致）。
+    field_descriptions = dict(cached.get("field_descriptions", {}) or {})
+
+    missing_fields = [f for f in fields if f and f not in field_descriptions]
     clients = load_clients()
     client_id = cached.get("client_id", "")
 
-    if client_id and fields:
+    if missing_fields and client_id and fields:
         client = next((c for c in clients if c["id"] == client_id), None)
         if client:
             conn, result = _create_sap_connection_with_retry(client)
@@ -2260,13 +2265,14 @@ async def rfc_export(req: RfcExportRequest):
                             for f in fields_meta.get("fields", []):
                                 fname = f.get("FIELDNAME", "")
                                 desc = f.get("DESCRIPTION", "")
-                                if fname and desc:
+                                if fname and desc and fname not in field_descriptions:
                                     field_descriptions[fname] = desc
                             logger.info(f"[RFC Export] Got {len(field_descriptions)} descriptions from table {sap_table}")
 
                     # 方法2：如果方法1没有获取到足够的描述，使用DD03T查询
-                    if len(field_descriptions) < len(fields) // 2:
-                        dd03t_desc = _get_field_descriptions_by_name(conn, fields)
+                    still_missing = [f for f in fields if f and f not in field_descriptions]
+                    if still_missing:
+                        dd03t_desc = _get_field_descriptions_by_name(conn, still_missing)
                         for fname, desc in dd03t_desc.items():
                             if fname not in field_descriptions:
                                 field_descriptions[fname] = desc
@@ -2489,11 +2495,16 @@ def _execute_rfc_task(rfc_config_id: str, output_mode: str, target_table_overrid
         ws.title = table_name[:31]
         hdr_font = Font(name='微软雅黑', bold=True, color='FFFFFF', size=11)
         hdr_fill = PatternFill(start_color='4472C4', end_color='4472C4', fill_type='solid')
-        hdr_align = Alignment(horizontal='center', vertical='center')
+        hdr_align = Alignment(horizontal='center', vertical='center', wrap_text=True)
         thin = Border(left=Side(style='thin'), right=Side(style='thin'), top=Side(style='thin'), bottom=Side(style='thin'))
 
+        # Use the user-entered field descriptions from the RFC config so the
+        # header carries the Chinese description when one is configured.
+        field_descriptions = config.get("field_descriptions", {}) or {}
         for col_idx, col_name in enumerate(all_fields, 1):
-            cell = ws.cell(row=1, column=col_idx, value=col_name)
+            desc = field_descriptions.get(col_name, "")
+            header = f"{col_name} {desc}" if desc else col_name
+            cell = ws.cell(row=1, column=col_idx, value=header)
             cell.font = hdr_font; cell.fill = hdr_fill; cell.alignment = hdr_align; cell.border = thin
 
         row_font = Font(name='微软雅黑', size=10)
