@@ -87,8 +87,28 @@ def load_json(path: Path, default: Any = None) -> Any:
     return default
 
 def save_json(path: Path, data: Any) -> None:
-    with open(path, "w", encoding="utf-8-sig") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    """
+    Atomically write JSON to `path` via tmp-file + os.replace.
+
+    Crash-safe: a reader will always see either the old contents or the new
+    contents, never a half-written file. On Windows, os.replace is atomic for
+    files on the same volume (rename(2) replacement).
+    """
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8-sig") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        # Best-effort cleanup of orphan tmp file so it does not accumulate
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+        raise
 
 def load_clients() -> List[Dict[str, Any]]:
     return load_json(CLIENTS_FILE, [])
@@ -1810,8 +1830,11 @@ def _run_rfc_upload_task(
                 _update(50, "Ensuring column widths...")
                 alter_result = db.ensure_column_widths(target_table, all_fields, all_rows)
                 if not alter_result.get("success"):
-                    logger.warning(f"Column width check failed: {alter_result.get('message')}, continuing...")
-                elif alter_result.get("altered"):
+                    err_msg = alter_result.get("message", "Unknown alter failure")
+                    _update(0, "Column alter failed", status="error", error=err_msg)
+                    db.close()
+                    return
+                if alter_result.get("altered"):
                     logger.info(f"Altered columns: {alter_result['altered']}")
 
             _update(70, "Writing to database...")
@@ -2056,8 +2079,11 @@ def _run_rfc_upload_task(
             _update(50, "Ensuring column widths...")
             alter_result = db.ensure_column_widths(target_table, all_fields, all_rows)
             if not alter_result.get("success"):
-                logger.warning(f"Column width check failed: {alter_result.get('message')}, continuing...")
-            elif alter_result.get("altered"):
+                err_msg = alter_result.get("message", "Unknown alter failure")
+                _update(0, "Column alter failed", status="error", error=err_msg)
+                db.close()
+                return
+            if alter_result.get("altered"):
                 logger.info(f"Altered columns: {alter_result['altered']}")
 
         _update(70, "Writing to database...")
@@ -2536,7 +2562,10 @@ def _execute_rfc_task(rfc_config_id: str, output_mode: str, target_table_overrid
                 db.close()
                 return {"success": False, "message": f"建表失败: {create_result.get('message', '')}"}
         else:
-            db.ensure_column_widths(target_table, all_fields, all_rows)
+            alter_result = db.ensure_column_widths(target_table, all_fields, all_rows)
+            if not alter_result.get("success"):
+                db.close()
+                return {"success": False, "message": f"列宽调整失败: {alter_result.get('message', '')}"}
 
         key_fields = config.get("key_fields", [])
         sync_mode = config.get("sync_mode", "merge")

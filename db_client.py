@@ -466,7 +466,8 @@ class DatabaseClient:
         Ensure existing table columns are wide enough for the data.
         If a column is too narrow, ALTER it to accommodate the widest value.
 
-        Returns {"success": True, "altered": ["COL1", "COL2"]} or {"success": False, "message": "..."}
+        On success:      {"success": True, "altered": ["COL1", "COL2"]}
+        On partial fail: {"success": False, "altered": [...], "failures": [{"column": ..., "error": ..., "from": ..., "to": ...}], "message": "..."}
         """
         try:
             existing_cols = {c["name"].upper(): c for c in self.get_table_columns(table_name)}
@@ -481,7 +482,8 @@ class DatabaseClient:
                     if isinstance(v, str):
                         max_lens[f] = max(max_lens.get(f, 0), len(v))
 
-            altered = []
+            altered: List[str] = []
+            failures: List[Dict[str, Any]] = []
             for fname in required_fields:
                 fname_upper = fname.upper()
                 if fname_upper not in existing_cols:
@@ -503,14 +505,34 @@ class DatabaseClient:
                             altered.append(fname)
                             logger.info(f"Altered column [{table_name}].[{fname}]: {current_len} -> {new_len}")
                         except Exception as e:
-                            logger.warning(f"Failed to alter column [{table_name}].[{fname}]: {e}")
-                            # Try to log more details about the failure
+                            logger.error(
+                                f"Failed to alter column [{table_name}].[{fname}]: {e} "
+                                f"(required NVARCHAR({new_len}), have NVARCHAR({current_len}))"
+                            )
+                            failures.append({
+                                "column": fname,
+                                "from": current_len,
+                                "to": new_len,
+                                "required": required_len,
+                                "error": str(e),
+                            })
+                            # Roll back so the connection is usable for subsequent ALTERs
                             try:
-                                self.cursor.execute("SELECT @@ERROR")
-                            except:
+                                self.conn.rollback()
+                            except Exception:
                                 pass
 
+            if failures:
+                return {
+                    "success": False,
+                    "altered": altered,
+                    "failures": failures,
+                    "message": (
+                        f"ALTER failed for {len(failures)} column(s) on [{table_name}]: "
+                        + ", ".join(f["column"] for f in failures)
+                    ),
+                }
             return {"success": True, "altered": altered}
         except Exception as e:
             logger.error(f"ensure_column_widths failed: {e}")
-            return {"success": False, "message": str(e)}
+            return {"success": False, "message": str(e), "failures": [], "altered": []}
