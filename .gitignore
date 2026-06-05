@@ -9,6 +9,11 @@ env/
 .venv/
 ENV/
 
+# Environment secrets — must NEVER be committed
+.env
+.env.local
+.env.*.local
+
 # SAPTableSync 运行时生成的文件（包含敏感信息）
 clients.json
 config.json

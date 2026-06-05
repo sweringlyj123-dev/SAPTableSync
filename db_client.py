@@ -455,3 +455,62 @@ class DatabaseClient:
         except Exception as e:
             logger.error(f"get_table_columns failed for {table_name}: {e}")
             return []
+
+    def ensure_column_widths(
+        self,
+        table_name: str,
+        required_fields: List[str],
+        all_rows: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """
+        Ensure existing table columns are wide enough for the data.
+        If a column is too narrow, ALTER it to accommodate the widest value.
+
+        Returns {"success": True, "altered": ["COL1", "COL2"]} or {"success": False, "message": "..."}
+        """
+        try:
+            existing_cols = {c["name"].upper(): c for c in self.get_table_columns(table_name)}
+            if not existing_cols:
+                return {"success": True, "altered": []}
+
+            # Calculate max lengths needed for each field
+            max_lens = {}
+            for row in all_rows:
+                for f in required_fields:
+                    v = row.get(f)
+                    if isinstance(v, str):
+                        max_lens[f] = max(max_lens.get(f, 0), len(v))
+
+            altered = []
+            for fname in required_fields:
+                fname_upper = fname.upper()
+                if fname_upper not in existing_cols:
+                    continue
+                col = existing_cols[fname_upper]
+                current_type = col["type"].upper()
+                current_len = col["length"] or 0
+                required_len = max_lens.get(fname, 0)
+
+                # Only expand NVARCHAR columns, and only if needed
+                if "NVARCHAR" in current_type and required_len > current_len:
+                    new_len = min(max(required_len, 1), 4000)
+                    if new_len > current_len:
+                        alter_sql = f"ALTER TABLE [{table_name}] ALTER COLUMN [{fname}] NVARCHAR({new_len}) NULL"
+                        logger.info(f"Attempting to alter column [{table_name}].[{fname}] from NVARCHAR({current_len}) to NVARCHAR({new_len})")
+                        try:
+                            self.cursor.execute(alter_sql)
+                            self.conn.commit()
+                            altered.append(fname)
+                            logger.info(f"Altered column [{table_name}].[{fname}]: {current_len} -> {new_len}")
+                        except Exception as e:
+                            logger.warning(f"Failed to alter column [{table_name}].[{fname}]: {e}")
+                            # Try to log more details about the failure
+                            try:
+                                self.cursor.execute("SELECT @@ERROR")
+                            except:
+                                pass
+
+            return {"success": True, "altered": altered}
+        except Exception as e:
+            logger.error(f"ensure_column_widths failed: {e}")
+            return {"success": False, "message": str(e)}

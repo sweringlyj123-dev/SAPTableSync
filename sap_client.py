@@ -528,7 +528,111 @@ def get_sap_table_fields(
                 "LENGTH": f.get("LENGTH", ""),
             })
 
+    # Try to enrich with Chinese descriptions via DDIF_FIELDINFO_GET
+    try:
+        texts = _get_sap_field_descriptions(conn, sap_table)
+        if texts:
+            text_map = {t["FIELDNAME"]: t for t in texts}
+            for fm in fields_meta:
+                if fm["FIELDNAME"] in text_map:
+                    fm["DESCRIPTION"] = text_map[fm["FIELDNAME"]].get("DESCRIPTION", "")
+    except Exception:
+        pass  # descriptions are optional, don't fail on error
+
     return {"success": True, "fields": fields_meta}
+
+def _get_sap_field_descriptions(conn, table_name: str) -> list:
+    """
+    Get field descriptions for a SAP table.
+    1) Try DD03T table (DDIC field texts) with Chinese language codes.
+    2) Fall back to DDIF_FIELDINFO_GET.
+    3) Last resort: English via DDIF_FIELDINFO_GET.
+    Returns list of {FIELDNAME, DESCRIPTION} dicts.
+    """
+    # ── Method 1: Read DD03T directly for Chinese texts (most reliable) ──
+    for lang in ["ZH", "1"]:
+        try:
+            result = conn.call(
+                "RFC_READ_TABLE",
+                QUERY_TABLE="DD03T",
+                DELIMITER="|",
+                FIELDS=[{"FIELDNAME": "FIELDNAME"}, {"FIELDNAME": "DDTEXT"}],
+                OPTIONS=[
+                    {"TEXT": f"TABNAME = '{table_name}'"},
+                    {"TEXT": f"AND DDLANGUAGE = '{lang}'"},
+                ],
+                ROWCOUNT=0,
+            )
+            rows = result.get("DATA", [])
+            if rows:
+                texts = []
+                for row in rows:
+                    wa = row.get("WA", "")
+                    parts = wa.split("|")
+                    if len(parts) >= 2:
+                        fname = parts[0].strip()
+                        dtext = parts[1].strip()
+                        if fname and not fname.startswith("."):
+                            texts.append({"FIELDNAME": fname, "DESCRIPTION": dtext})
+                if texts:
+                    logger.info(f"Got {len(texts)} Chinese field descriptions from DD03T for {table_name} (lang={lang})")
+                    return texts
+        except Exception as e:
+            logger.debug(f"DD03T read failed for lang={lang}: {e}")
+            continue
+
+    # ── Method 2: DDIF_FIELDINFO_GET, check if descriptions are actually Chinese ──
+    for lang in ["ZH", "1"]:
+        try:
+            result = conn.call(
+                "DDIF_FIELDINFO_GET",
+                TABNAME=table_name,
+                LANGU=lang,
+                LFIELDNAME="",
+            )
+            texts = _parse_dfies_descriptions(result.get("DFIES_TAB", []))
+            if texts and _has_cjk_text(texts):
+                logger.info(f"Got {len(texts)} Chinese descriptions via DDIF_FIELDINFO_GET for {table_name} (lang={lang})")
+                return texts
+        except Exception:
+            continue
+
+    # ── Method 3: English fallback (only if no Chinese found) ──
+    try:
+        result = conn.call(
+            "DDIF_FIELDINFO_GET",
+            TABNAME=table_name,
+            LANGU="E",
+            LFIELDNAME="",
+        )
+        texts = _parse_dfies_descriptions(result.get("DFIES_TAB", []))
+        if texts:
+            logger.info(f"Got {len(texts)} English descriptions for {table_name}")
+            return texts
+    except Exception:
+        pass
+
+    return []
+
+def _has_cjk_text(texts: list) -> bool:
+    """Check if any description contains CJK characters."""
+    import re
+    cjk = re.compile(r'[一-鿿㐀-䶿豈-﫿]')
+    for t in texts:
+        if cjk.search(t.get("DESCRIPTION", "")):
+            return True
+    return False
+
+def _parse_dfies_descriptions(dfies_tab: list) -> list:
+    """Parse DFIES_TAB from DDIF_FIELDINFO_GET into {FIELDNAME, DESCRIPTION} list."""
+    texts = []
+    for item in dfies_tab:
+        fname = (item.get("FIELDNAME") or "").strip()
+        if not fname or fname.startswith("."):
+            continue
+        desc = (item.get("SCRTEXT_L") or item.get("SCRTEXT_M") or item.get("SCRTEXT_S") or item.get("REPTEXT") or "").strip()
+        texts.append({"FIELDNAME": fname, "DESCRIPTION": desc})
+    return texts
 
 
 def estimate_wa_width(fields: List[str], field_lengths: Dict[str, int] = None) -> int:
@@ -547,3 +651,258 @@ def estimate_wa_width(fields: List[str], field_lengths: Dict[str, int] = None) -
         else:
             total += 20 + 1  # conservative default
     return total
+
+
+# ─── Generic RFC Call ─────────────────────────────────────────────────────────
+
+def discover_rfc_interface(conn, rfc_name: str) -> Dict[str, Any]:
+    """
+    Discover the interface metadata for any RFC function.
+
+    Uses RFC_GET_FUNCTION_INTERFACE to retrieve:
+      - IMPORT parameters (simple values)
+      - EXPORT parameters (simple values)
+      - TABLES parameters (internal tables)
+
+    Returns:
+        {"success": True,
+         "name": "RFC_READ_TABLE",
+         "import": [{"name": "QUERY_TABLE", "type": "CHAR", "length": 30}, ...],
+         "export": [{"name": "DATA", "type": "TABLE"}, ...],
+         "tables": [{"name": "FIELDS", "type": "TABLE"}, ...]}
+
+    Falls back to {} if the function cannot be introspected.
+    """
+    try:
+        result = conn.call(
+            "RFC_GET_FUNCTION_INTERFACE",
+            FUNCNAME=rfc_name,
+        )
+    except Exception as e:
+        err_code = getattr(e, 'code', None)
+        err_msg = str(e)
+        # Try to get more details from exception attributes
+        if hasattr(e, 'key'):
+            err_msg = f"{err_msg} (key: {e.key})"
+        if hasattr(e, 'group'):
+            err_msg = f"{err_msg} (group: {e.group})"
+        logger.warning(f"RFC_GET_FUNCTION_INTERFACE failed for {rfc_name}: {err_msg}")
+        error_detail = err_msg
+        if err_code:
+            error_detail = f"[{err_code}] {err_msg}"
+        try:
+            logger.info(f"[RFC Discover] Trying fallback call for {rfc_name}")
+            probe = conn.call(rfc_name)
+            if probe:
+                logger.info(f"[RFC Discover] Fallback call succeeded for {rfc_name}, keys={list(probe.keys())}")
+                import_params = []
+                export_params = []
+                table_params = []
+                for key, val in probe.items():
+                    if isinstance(val, list):
+                        fields = []
+                        if len(val) > 0 and isinstance(val[0], dict):
+                            for fname in val[0].keys():
+                                fields.append({"name": fname, "type": "CHAR", "length": "50"})
+                        table_params.append({"name": key, "type": "TABLE", "length": "0", "fields": fields})
+                    else:
+                        export_params.append({"name": key, "type": "CHAR", "length": str(len(str(val))), "optional": True, "default": ""})
+                return {
+                    "success": True,
+                    "name": rfc_name,
+                    "import": import_params,
+                    "export": export_params,
+                    "tables": table_params,
+                }
+        except Exception as e2:
+            logger.warning(f"[RFC Discover] Fallback call also failed for {rfc_name}: {e2}")
+            return {"success": False, "error": error_detail, "error_code": str(err_code) if err_code else None, "name": rfc_name}
+
+    # Debug: log raw result keys and sample
+    logger.info(f"[RFC Discover] Raw result keys for {rfc_name}: {list(result.keys()) if isinstance(result, dict) else type(result)}")
+    if isinstance(result, dict):
+        for k, v in result.items():
+            if isinstance(v, list) and len(v) > 0:
+                logger.info(f"[RFC Discover]   {k}: list[{len(v)}], sample={str(v[0])[:200]}")
+            else:
+                logger.info(f"[RFC Discover]   {k}: {str(v)[:200]}")
+    logger.info(f"[RFC Discover] Raw result: {str(result)[:1000]}")
+
+    # Normalize metadata from RFC_GET_FUNCTION_INTERFACE output
+    # SAP returns: PARAMS (list of parameters) and FIELDS (list of sub-fields)
+    # Field names: PARAMCLASS (I/E/T), PARAMETER (name), EXID (type), INTLENGTH (length), DEFAULT, OPTIONAL
+    # Sub-fields: FIELDNAME, EXID, INTLENGTH grouped by TABNAME (table param name)
+    raw_params = result.get("PARAMS", [])
+    raw_fields = result.get("FIELDS", [])
+
+    logger.info(f"[RFC Discover] raw_params count: {len(raw_params)}, raw_fields count: {len(raw_fields)}")
+
+    # Build field-type lookup from FIELDS structure
+    # FIELDS is a flat list; group by TABNAME (the parent table parameter name)
+    fields_by_param: Dict[str, List[Dict]] = {}
+    for fld in raw_fields:
+        parent = fld.get("TABNAME", "").strip()
+        if parent:
+            fields_by_param.setdefault(parent, []).append(fld)
+
+    import_params = []
+    export_params = []
+    table_params = []
+
+    for p in raw_params:
+        name = p.get("PARAMETER", "").strip()
+        param_class = p.get("PARAMCLASS", "").strip().upper()
+        field_type = p.get("EXID", "").strip().upper()
+        length = str(p.get("INTLENGTH", "0")).strip()
+
+        entry = {
+            "name": name,
+            "type": field_type or "CHAR",
+            "length": length,
+            "optional": p.get("OPTIONAL", "").strip().upper() == "X",
+            "default": p.get("DEFAULT", "").strip(),
+        }
+
+        # Attach sub-fields if this is a table parameter (PARAMCLASS=T)
+        if name in fields_by_param:
+            sub = fields_by_param[name]
+            entry["fields"] = [
+                {
+                    "name": sf.get("FIELDNAME", "").strip(),
+                    "type": sf.get("EXID", "").strip().upper(),
+                    "length": str(sf.get("INTLENGTH", "")).strip(),
+                }
+                for sf in sub
+            ]
+
+        if param_class == "I":
+            import_params.append(entry)
+        elif param_class == "E":
+            export_params.append(entry)
+        elif param_class == "T":
+            table_params.append(entry)
+
+    logger.info(f"[RFC Discover] Parsed: import={len(import_params)}, export={len(export_params)}, tables={len(table_params)}")
+
+    return {
+        "success": True,
+        "name": rfc_name,
+        "import": import_params,
+        "export": export_params,
+        "tables": table_params,
+    }
+
+
+def call_rfc_generic(
+    conn,
+    rfc_name: str,
+    import_params: Optional[Dict[str, Any]] = None,
+    tables_params: Optional[Dict[str, List[Dict]]] = None,
+) -> Dict[str, Any]:
+    """
+    Call an arbitrary RFC function with dynamic parameters.
+
+    Args:
+        conn:           pyrfc.Connection
+        rfc_name:       Function name, e.g. "BAPI_SALESORDER_GETLIST"
+        import_params:  Dict of {PARAM_NAME: value} for IMPORTING parameters
+        tables_params:  Dict of {PARAM_NAME: [row_dicts]} for TABLE parameters
+
+    Returns:
+        {"success": True,
+         "exports": {PARAM: value, ...},
+         "tables": {
+             "TABLE_NAME": {"fields": [...], "rows": [...]},
+             ...
+         }}
+
+    Exports and tables are normalized to consistent Python dicts.
+    """
+    import_params = import_params or {}
+    tables_params = tables_params or {}
+
+    # Build call kwargs
+    call_kwargs: Dict[str, Any] = {}
+
+    def normalize_date_value(val: str) -> str:
+        """Convert various date formats to SAP-compatible YYYYMMDD format."""
+        import re
+        val = val.strip()
+        # Already YYYYMMDD
+        if re.match(r'^\d{8}$', val):
+            return val
+        # YYYY-MM-DD
+        if re.match(r'^\d{4}-\d{2}-\d{2}$', val):
+            return val.replace('-', '')
+        # YYYY.MM.DD
+        if re.match(r'^\d{4}\.\d{2}\.\d{2}$', val):
+            return val.replace('.', '')
+        # YYYY/MM/DD
+        if re.match(r'^\d{4}/\d{2}/\d{2}$', val):
+            return val.replace('/', '')
+        return val
+
+    for key, val in import_params.items():
+        if val is None or val == "":
+            continue
+        if isinstance(val, str):
+            call_kwargs[key] = normalize_date_value(val)
+        else:
+            call_kwargs[key] = val
+
+    for key, rows in tables_params.items():
+        if not isinstance(rows, list):
+            call_kwargs[key] = rows
+        elif len(rows) == 0:
+            call_kwargs[key] = []
+        else:
+            call_kwargs[key] = rows
+
+    try:
+        raw_result = conn.call(rfc_name, **call_kwargs)
+    except Exception as e:
+        err_code = getattr(e, "code", None)
+        err_msg = str(e)
+        # Provide more helpful error messages for common issues
+        if "date value required" in err_msg.lower():
+            err_msg = f"{err_msg} - 日期格式可能需要是 YYYYMMDD 或 YYYY.MM.DD，请检查参数 {key} 的格式"
+        return {
+            "success": False,
+            "error": err_msg,
+            "error_code": err_code,
+        }
+
+    # Separate EXPORT (return values) from TABLE (result sets)
+    exports: Dict[str, Any] = {}
+    tables: Dict[str, Any] = {}
+
+    for key, val in raw_result.items():
+        logger.info(f"[RFC Call] key={key}, type={type(val).__name__}, is_list={isinstance(val, list)}, val={repr(val)[:100]}")
+        if isinstance(val, list):
+            # Internal table — parse into fields + rows
+            if len(val) == 0:
+                tables[key] = {"fields": [], "rows": []}
+            else:
+                # Detect field names from first row (dict-style) or treat keys
+                logger.info(f"[RFC Call] table {key}: len={len(val)}, first_elem_type={type(val[0]).__name__}")
+                if isinstance(val[0], dict):
+                    fields = list(val[0].keys())
+                    rows = []
+                    for row in val:
+                        if isinstance(row, dict):
+                            rows.append({k: str(v) if v is not None else "" for k, v in row.items()})
+                        else:
+                            rows.append(row)
+                    logger.info(f"[RFC Call] setting tables['{key}']: fields={fields[:5]}, rows={len(rows)}, first_row={rows[0] if rows else 'NONE'}")
+                    tables[key] = {"fields": fields, "rows": rows}
+                else:
+                    tables[key] = {"fields": [], "rows": val}
+        else:
+            # Scalar EXPORT value
+            exports[key] = val
+
+    return {
+        "success": True,
+        "exports": exports,
+        "tables": tables,
+    }

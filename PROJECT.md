@@ -155,6 +155,8 @@ SAPTableSync\
 │   ├── index.html           # 主页面
 │   ├── app.js               # 前端 JavaScript（IIFE 模式）
 │   └── styles.css           # 样式文件
+├── rfc_history.json         # RFC 调用历史存储（运行时生成）
+├── rfc_mappings.json        # RFC→表映射配置（运行时生成，Phase 4）
 └── requirements.txt         # Python 依赖
 ```
 
@@ -580,6 +582,15 @@ INSERT INTO SAP_BSEG (...) VALUES (...);
 | POST | `/api/tasks/once` | 创建一次性任务 |
 | DELETE | `/api/tasks/once/{task_id}` | 取消 |
 
+### 通用 RFC
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/api/rfc/discover` | 获取 RFC 函数接口元数据 |
+| POST | `/api/rfc/call` | 执行 RFC 调用（预览） |
+| POST | `/api/rfc/upload` | 后台上传至数据库 |
+| GET | `/api/rfc/upload/progress/{task_id}` | 轮询上传进度 |
+| GET | `/api/rfc/history` | 调用历史记录 |
+
 ---
 
 ## WHERE 条件构建规则（关键）
@@ -632,6 +643,7 @@ options = [
 | clients | page-clients | 客户端管理（CRUD + 测试连接） |
 | scheduler | page-scheduler | 定时任务 + 临时任务 |
 | monitor | page-monitor | 监控面板 |
+| **rfc** | **page-rfc** | **通用RFC（任意RFC函数调用 + 数据库上传）** |
 
 ### 同步页面 UI 流程
 
@@ -873,6 +885,7 @@ Remove-Item "C:\Users\sweri\.openclaw\workspace\SAPTableSync\__pycache__" -Recur
 *文档更新：2026-04-24 — 补充错误处理、安全注意事项、前端状态管理、多公司代码交互、build_options 引号保护、MERGE SQL 完整示例、实现计划验收标准*
 *文档更新：2026-04-29 — SQL Server TIME 类型字段检测修复（Error 241）、UI Logo 与中文标题更新*
 *文档更新：2026-04-25 — 补充 DATA_BUFFER_EXCEEDED 解决方案（智能分块 + WHERE 字段注入）、WA 解析修复（maxsplit 保留尾部空字段）、ABAP Dictionary 内部类型映射（C/N/D/I/P/F/T/X）、DELETE-then-INSERT 机制（基于实际 SAP 数据值）、UI 简化（移除公司代码/日期输入框）、运算符空格规范化、多层字段去重保护*
+*文档更新：2026-05-02 — 新增通用 RFC 函数接口平台：discover_rfc_interface()、call_rfc_generic()、/api/rfc/* 系列 API、page-rfc 前端页面*
 
 ---
 
@@ -1151,3 +1164,769 @@ delete_where = " AND ".join(delete_parts)
        ↓ 失败 → 终止
 100% → 记录同步日志（sync_logs.json）
 ```
+
+---
+
+## 2026-05-02 通用 RFC 函数接口平台
+
+### 概述
+
+基于 SAPTableSync 现有架构，扩展为**通用 RFC 函数调用平台**，支持用户自定义输入任意 RFC 函数及其参数，获取 SAP 返回数据表并上传到数据库。
+
+与现有「数据同步」的区别：
+
+| 维度 | 数据同步 (RFC_READ_TABLE) | 通用 RFC |
+|------|--------------------------|----------|
+| 函数 | 固定 `RFC_READ_TABLE` | **任意 RFC 函数** |
+| 参数 | 固定的 FIELDS/OPTIONS/ROWCOUNT | **动态参数**（IMPORT/TABLES/STRUCT） |
+| 返回 | 固定 DATA + FIELDS 表 | **任意输出结构**（TABLE/EXPORT） |
+| 表配置 | 预先配置表+字段+WHERE | **运行时指定** |
+
+---
+
+### 页面入口
+
+侧边栏新增「**通用RFC**」Tab，页面流程：
+
+```
+① 选择客户端 → 输入RFC函数名 → 查询接口
+    ↓
+② 查看接口定义（IMPORT/TABLES/EXPORT 参数列表）
+    ↓
+③ 填写参数（动态表单） → 执行调用
+    ↓
+④ 预览返回数据 → 选择目标表 → 上传数据库
+```
+
+---
+
+### 新增 API
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| `POST` | `/api/rfc/discover` | 获取 RFC 函数接口元数据（IMPORT/TABLES/EXPORT 参数定义） |
+| `POST` | `/api/rfc/call` | 执行 RFC 调用（预览，最多 200 行/表） |
+| `POST` | `/api/rfc/upload` | 后台执行 RFC + 上传到 SQL Server |
+| `GET` | `/api/rfc/upload/progress/{task_id}` | 轮询上传进度 |
+| `GET` | `/api/rfc/history` | RFC 调用历史记录 |
+
+---
+
+### 核心函数（sap_client.py）
+
+#### discover_rfc_interface(conn, rfc_name)
+
+调用 `RFC_GET_FUNCTION_INTERFACE` 获取函数接口元数据：
+
+```python
+def discover_rfc_interface(conn, rfc_name: str) -> Dict[str, Any]:
+    result = conn.call("RFC_GET_FUNCTION_INTERFACE", FUNCTIONNAME=rfc_name)
+    # 解析 PARAMETER + FIELDS 子结构
+    # 按 PARAMCLAS 分类：X=IMPORT, E=EXPORT, T=TABLES
+    return {
+        "success": True,
+        "name": rfc_name,
+        "import": [{"name": "...", "type": "CHAR", "length": "30", "optional": False, "default": ""}],
+        "export": [{"name": "...", "type": "CHAR", "length": "30"}],
+        "tables": [{"name": "...", "type": "TABLE", "fields": [{"name": "...", "type": "CHAR", "length": "10"}]}],
+    }
+```
+
+#### call_rfc_generic(conn, rfc_name, import_params, tables_params)
+
+通用 RFC 调用，参数和返回结构完全动态：
+
+```python
+r = call_rfc_generic(
+    conn,
+    rfc_name="BAPI_SALESORDER_GETLIST",
+    import_params={"SALESORGANIZATION": "1000", "DISTR_CHAN": "10"},
+    tables_params={"SALES_ORDERS": [{"CUSTOMER_NUMBER": "0000001000"}]}
+)
+# 返回标准化格式：
+# {
+#   "success": True,
+#   "exports": {"RETURN": [...]},        # 导出参数
+#   "tables": {
+#       "SALES_ORDERS": {"fields": [...], "rows": [...]},
+#       "RETURN": {"fields": [...], "rows": [...]}
+#   }
+# }
+```
+
+**注意**：如果 SAP 系统不允许 `RFC_GET_FUNCTION_INTERFACE`，discover 会失败。此时前端可降级为手动输入参数结构（后续扩展）。
+
+---
+
+### 后台上传流程（_run_rfc_upload_task）
+
+```
+ 5%  → 连接 SAP
+15%  → call_rfc_generic() 执行 RFC
+      ↓ 失败 → 终止
+30%  → 解析返回 tables，取第一个非空表作为数据源
+      ↓ 无数据 → 终止
+40%  → 连接 SQL Server
+50%  → 目标表不存在 → 从返回字段推断类型建表
+      ↓
+70%  → 写入数据（MERGE 或 REPLACE 模式）
+100% → 记录 RFC 调用历史（rfc_history.json）
+```
+
+---
+
+### 字段类型推断（自动建表）
+
+当目标表不存在时，从 RFC 返回的实际数据值推断 SQL 类型：
+
+| Python 类型 | SAP 推断类型 | SQL Server |
+|-------------|-------------|------------|
+| `int` | INT | INT |
+| `float` | DEC | DECIMAL(18,2) |
+| `str` | CHAR | NVARCHAR(255) |
+
+---
+
+### 新增文件
+
+| 文件 | 说明 |
+|------|------|
+| `rfc_history.json` | RFC 调用历史记录存储 |
+| `rfc_mappings.json` | RFC→表映射配置（预留 Phase 4） |
+
+---
+
+### 前端新增页面（static/index.html — page-rfc）
+
+```html
+<!-- 通用RFC Tab -->
+<div id="page-rfc" class="page">
+  <!-- RFC 函数发现 -->
+  <div class="card" id="rfc-interface-card" style="display:none;">
+    <!-- IMPORT 参数 → 文本框 -->
+    <!-- TABLES 参数 → 可编辑表格（点击表头添加行） -->
+  </div>
+
+  <!-- 调用结果 -->
+  <div class="card" id="rfc-result-card" style="display:none;">
+    <!-- 第一个非空 TABLE 的前 200 行预览 -->
+  </div>
+
+  <!-- 上传配置 -->
+  <div class="card" id="rfc-upload-card" style="display:none;">
+    <!-- 目标表名 / 同步模式 / 唯一键选择 -->
+  </div>
+</div>
+```
+
+**关键交互**：
+- 点击表头 `+` 按钮添加 TABLES 参数行（`addRfcTableRow()`）
+- 执行调用后自动显示上传配置，并从第一个返回表名字生成建议目标表名 `SAP_<TABLE_NAME>`
+- 唯一键字段通过复选框选择（M собойGE 模式必填）
+
+---
+
+### 与现有模块的复用关系
+
+| 已有组件 | 复用方式 |
+|---------|---------|
+| `db_client.merge_upsert()` | 直接复用 |
+| `db_client.delete_and_insert()` | 直接复用 |
+| `db_client.create_table_from_sap_fields()` | 直接复用（字段类型推断建表） |
+| `DatabaseClient` | 直接复用 |
+| 进度弹窗 Modal | 复用同一 `progress-modal`，通过不同 title 区分 |
+| 客户端选择 | 复用 `loadClients()` 逻辑 |
+
+---
+
+### Phase 4 已实现：RFC 配置管理
+
+**功能概述**：将"通用RFC"改造为配置驱动的管理模式，支持保存/编辑/删除 RFC 调用配置。
+
+**核心功能**：
+1. **配置列表** — 显示所有已保存的 RFC 配置，支持搜索
+2. **配置管理** — 新建/编辑/删除配置
+3. **接口发现** — 点击"发现接口"自动获取 RFC 函数参数定义
+4. **参数配置** — 支持导入参数默认值、表格参数多行配置
+5. **执行调用** — 选择配置后可覆盖参数值，执行 RFC 调用
+6. **数据库上传** — 调用结果可一键上传到 SQL Server
+
+**RFC 配置数据结构** (`rfc_configs.json`)：
+```json
+{
+  "id": "uuid",
+  "name": "配置名称",
+  "rfc_name": "BAPI_SALESORDER_GETLIST",
+  "client_id": "uuid-client",
+  "import_params": {"PARAM1": "value1"},
+  "tables_params": {"TABLE1": [{"FIELD1": "val1"}]},
+  "target_table": "SAP_SALES_ORDERS",
+  "key_fields": ["VBELN"],
+  "sync_mode": "merge",
+  "enabled": true,
+  "description": "",
+  "created_at": "2026-05-04",
+  "updated_at": "2026-05-04"
+}
+```
+
+**新增 API**：
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/rfc/configs` | 获取所有 RFC 配置 |
+| POST | `/api/rfc/configs` | 新建 RFC 配置 |
+| PUT | `/api/rfc/configs/{id}` | 更新 RFC 配置 |
+| DELETE | `/api/rfc/configs/{id}` | 删除 RFC 配置 |
+| POST | `/api/rfc/configs/{id}/execute` | 执行已保存的配置 |
+
+---
+
+### 后续扩展
+
+1. **手动参数输入**：`RFC_GET_FUNCTION_INTERFACE` 权限受限时，允许用户手动填写接口定义
+2. **多表选择上传**：RFC 返回多个表时，允许用户选择要上传的表
+3. **EXPORT 参数展示**：将 RFC 的 EXPORT 参数（返回值）也展示给用户
+
+---
+
+## 2026-05-05 重要修复与经验总结
+
+### 修复 1：SQL Server 字符串截断（Error 8152/3621）— RFC 上传
+
+**症状**：`('22001', '[Microsoft][ODBC SQL Server Driver][SQL Server]将截断字符串或二进制数据。 (8152)')` — 自动创建的表列宽不足，INSERT 时数据被截断
+
+**根因**：
+- 自动建表时字段宽度从**第一行采样数据**推断（`all_rows[0]`），而非全表扫描
+- 预览数据被 cap at 200 行，第一行某些字段可能很短（如空字符串），导致 NVARCHAR 宽度推断过小（如 MAKTX 推断为 nvarchar(15) 而非正确的 40）
+- `_run_upload_task`（表配置管理）使用 `get_sap_table_fields()` 从 SAP 元数据获取真实字段长度，不存在此问题
+- `_run_rfc_upload_task`（通用 RFC）只能从 RFC 返回的**实际数据值**推断类型，无 SAP 元数据接口
+
+**解决方案** (`main.py` `_run_rfc_upload_task`)：
+
+1. **全表扫描计算最大长度**：在回退到采样推断之前，扫描**全部 718 行**计算每个字段的实际最大长度
+2. **去掉 255 上限**：旧代码 `min(len(s), 255)` 导致所有字符串被强制 cap at 255；新代码使用 `min(max(actual_len, 1), 4000)`
+3. **优先使用 RFC 接口元数据**：通过 `discover_rfc_interface()` 获取 SAP TABLES 参数的 TYPE/INTLENGTH（`ZMMR045_RFC` 的 `SHOWLIST2` 接口返回 TYPE=U 无子字段，该路径不适用）
+4. **备选 get_sap_table_fields()**：对 RFC 函数本身调用 NO_DATA 模式获取字段元数据（`ZMMR045_RFC` 返回 TABLE_NOT_AVAILABLE，路径不适用）
+
+```python
+# 扫描全部行计算最大长度
+max_lens = {f: 0 for f in all_fields}
+for row in all_rows:
+    for f in all_fields:
+        v = row.get(f)
+        if isinstance(v, str):
+            max_lens[f] = max(max_lens[f], len(v))
+
+# 用 max(sample_len, computed_max_len) 确定列宽
+slen = str(min(max(max(len(s), max_lens.get(fname, 0)), 1), 4000))
+```
+
+**验证结果**：扫描 718 行全量数据后，MAKTX=nvarchar(40)、SHUL=nvarchar(9)、PSP=nvarchar(15) 等，INSERT 成功。
+
+### 修复 2：前端状态混乱导致字段/表格不匹配
+
+**症状**：`No fields available to create table` — 上传时 `all_fields` 为空，但 RFC 明明返回了 718 行数据
+
+**根因**：前端 `_rfcResult` 缓存了上一次 execute 返回的数据，包含**上一次执行时选中的表格的字段**。用户切换下拉框选择不同表格（IT_DATA → SHOWLIST2）时，`selected_table` 在后端被更新，但：
+
+1. `execute_rfc_config` API 接收 `result_table` 参数，但后端收到的是**空值**（前端 execute 调用时未传 `result_table`，导致后端默认选 `available_tables[0]`，即 IT_DATA）
+2. 后续 `switchRfcResultTable()` 只更新了 UI 和 `window._rfcResult.selected_table`，但 `_rfcResult.tables` 里 IT_DATA 和 SHOWLIST2 的字段数据都存在
+3. `startRfcUpload()` 从 `_rfcResult.tables[selectedTable]` 取字段，`selectedTable` 由下拉框 DOM 决定，与 `_rfcResult` 缓存状态可能不同步
+
+**根本问题**：两处状态管理：
+- `window._rfcResult` — 缓存 execute 返回的所有表格数据
+- `window._rfcUploadState` — 重写后新增的统一状态对象（`selectedTable` + `tableData`）
+
+前端流程：
+```
+executeRfcConfig() → POST /api/rfc/configs/{id}/execute?result_table=当前下拉框
+  ↓
+后端返回：tables={IT_DATA, RETURN, SHOWLIST1, SHOWLIST2}, selected_table=用户选择的表
+  ↓
+window._rfcUploadState = { tables, selectedTable, tableData, ... }
+  ↓
+switchRfcResultTable() → 更新 _rfcUploadState.selectedTable + tableData（仅状态变更，不重新请求）
+  ↓
+startRfcUpload() → 从 _rfcUploadState.selectedTable + tableData 取字段，selected_fields=[]（后端取全部字段）
+```
+
+### 修复 3：Python `__pycache__` 缓存导致代码更新不生效
+
+**症状**：修改了 `main.py`，但服务器运行的仍是旧代码（端口被占用，新进程启动失败）
+
+**根因**：Windows 上 `taskkill` 后端口可能处于 TIME_WAIT 状态（几秒后才释放）。`taskkill` 杀掉的可能是另一个进程，而非实际的 FastAPI 服务器。导致开发者以为服务器已重启，实际上旧服务器仍在运行。
+
+**排查方法**：
+```powershell
+# 查看端口 8001 被哪个 PID 占用
+netstat -ano | findstr :8001 | findstr LISTENING
+
+# 查看该 PID 对应的命令行
+wmic process where processid=<PID> get commandline
+```
+
+**教训**：每次重启服务器必须确认 PID 变化，且清除 `__pycache__` 目录。保险做法是写一个启动脚本，同时完成杀进程、清除缓存、启动服务三个步骤。
+
+### 当前已知限制
+
+1. **`discover_rfc_interface` 对 ZMMR045_RFC 不返回子字段**：`RFC_GET_FUNCTION_INTERFACE` 返回 `SHOWLIST2` 的 TYPE=U，但 `fields=[]`（无子字段定义）。这可能是因为该 RFC 的接口定义使用了自定义结构，而非标准 TABLE 参数。**建议**：如果 `discover_rfc_interface` 返回空 `fields`，直接回退到数据扫描推断。
+
+2. **`get_sap_table_fields` 对 RFC 函数名不适用**：`get_sap_table_fields(conn, rfc_name)` 调用 `RFC_READ_TABLE` 查询 `rfc_name` 作为表名，会报 `TABLE_NOT_AVAILABLE`。只能用它来查**实际 SAP 数据库表**的字段元数据，不能查 RFC 函数返回的内部表。
+
+3. **预览 200 行 vs 全量数据**：execute API 返回预览数据（cap at 200 rows），但 upload 时 `_run_rfc_upload_task` 会用**同样参数**再次调用 RFC 获取全量数据（通过 `call_rfc_generic`），两次调用结果行数可能不同（41868 vs 718）。
+
+### 重启服务器的标准流程
+
+```powershell
+# 1. 杀掉所有 main.py 进程
+taskkill /F /FI "IMAGENAME eq python.exe"
+
+# 2. 等待端口释放
+Start-Sleep -Seconds 5
+
+# 3. 清除 Python 缓存
+Remove-Item "C:\Users\sweri\.openclaw\workspace\SAPTableSync\__pycache__" -Recurse -Force
+
+# 4. 启动服务器（用完整绝对路径）
+C:\Users\sweri\AppData\Local\Programs\Python\Python311\python.exe C:\Users\sweri\.openclaw\workspace\SAPTableSync\main.py
+```
+
+### 调试技巧
+
+1. **写调试日志到临时文件**（当日志无法实时查看时）：
+```python
+import pathlib
+debug_file = pathlib.Path(r'C:\Users\sweri\AppData\Local\Temp\rfc_upload_req.txt')
+debug_file.write_text(f"result_table={result_table}\nselected_fields={selected_fields}\n", encoding='utf-8')
+```
+
+2. **直接用 Python 测试完整上传流程**（绕过前端状态问题）：
+```python
+# 测试 upload API
+import requests
+resp = requests.post('http://localhost:8001/api/rfc/upload', json={
+    'rfc_name': 'ZMMR045_RFC',
+    'client_id': '<client_id>',
+    'import_params': {'P_MARK': '2', 'P_RIQI': '20260430', 'P_WERKS': '4000'},
+    'tables_params': {},
+    'target_table': 'SAP_TEST_FRESH',
+    'selected_fields': [],
+    'result_table': 'SHOWLIST2',
+    'key_fields': [],
+    'sync_mode': 'replace'
+})
+print(resp.json())
+```
+
+---
+
+*文档更新：2026-05-05 — RFC 上传 SQL Server 截断修复（扫描全部行计算字段宽度）、前端状态管理重构（_rfcUploadState 统一状态）、Python 缓存与进程管理经验*
+
+---
+
+## 2026-05-07 修复与遗留问题
+
+### 修复 1：通用RFC页面不显示（白屏）
+
+**症状**：点击侧边栏「通用RFC」导航链接，页面区域空白
+
+**根因**：
+- `<div id="page-rfc" class="page">` 的 HTML 块被嵌套在 `<div id="page-monitor" class="page">` 内部
+- 当 `page-monitor` 隐藏（`display: none`）时，其子元素 `page-rfc` 即使被 `showPage()` 添加了 `active` 类也无法显示
+- 这是之前的子 agent 在合并代码时把 rfc 的 HTML 块放在了 monitor 页面内部
+
+**解决方案**：将 `page-rfc` 的完整 HTML 块从 `page-monitor` 内部移出，放到 `page-monitor` 之后，成为所有 `page-*` 容器的同级元素
+
+**修改文件**：`static/index.html`
+
+**验证**：经用户确认，页面有加载了
+
+### 修复 2：通用RFC页面样式混乱
+
+**症状**：页面加载后标签显示错乱，按钮消失不见
+
+**根因**：旧版 `page-rfc` 使用大量内联样式（`style="..."`），与其他页面的 `.card` + `.form-row` 标准 CSS 样式不统一
+
+**解决方案**：全面重写 page-rfc 的 HTML 结构，参照 `page-query`（数据查询页）的标准布局规范，改为 3 个 `.card` 区块：
+1. **RFC 配置** — 搜索框 + 新建按钮 + 配置列表表格
+2. **执行 RFC** — 选择配置后展开参数输入和"执行"按钮
+3. **RFC 结果** — 执行后显示，含上传到 SAP 的表单
+
+- 所有按钮类名改为标准类（`btn-primary`、`btn-success`）
+- 输入控件统一使用 `.form-row` 布局
+- 保留所有与 `app.js` 交互用的 DOM id
+
+**修改文件**：`static/index.html`
+
+**验证**：经用户确认样式正常
+
+### 遗留问题 1：RFC 上传行数不一致（待明天排查）
+
+**症状**：
+- 执行 RFC 时确认对话框显示："确认上传到 [SAP_MB52]？约 **4382** 条"
+- 上传进度完成后显示："上传完成，**682** 行"
+- 预期上传 4382 行，实际只上传了 682 行
+
+**初步分析**：
+
+后端 `_run_rfc_upload_task` 在 upload 阶段**重新调用了一次 RFC**（并非复用预览数据）：
+
+```python
+r = call_rfc_generic(conn, rfc_name, import_params, tables_params)
+```
+
+两端计数来自不同调用：
+- **4382** ← 来自 `execute_rfc_config` 的 `table.total = len(t.get("rows", []))`（第一次 RFC 调用）
+- **682** ← 来自 `_run_rfc_upload_task` 中 `write_result.get("inserted", 0)`（第二次 RFC 调用 + 数据库写入）
+
+**可能原因（待验证）**：
+1. **RFC 有状态性**（最可能）：`ZMMR045_RFC`（或同类 RFC）具备内部状态，第二次调用时参数相同但只返回部分数据。可能测试数据源（Client 218/220）中存在其他条件导致行数不同
+2. **数据库写入部分失败**：`merge_upsert()` 的 `total_inserted += len(batch)` 只在批次成功时累加，如果部分批次失败但只返回了已成功计数，可能被忽略
+3. **SAP 会话限制**：同一个连接两次调用 RFC 可能导致结果不一致
+
+**明天排查计划**：
+1. 查看终端中 `main.py` 的日志输出，确认第二次 call_rfc_generic 返回的行数到底是 4382 还是 682
+2. 如果第二次也是 4382 但只写了 682 → 检查 `merge_upsert` 或 `delete_and_insert` 的批次处理
+3. 如果第二次就是 682 → 确认 RFC 是否每次调用结果不同（SAP 侧问题），考虑是否缓存第一次调用数据直接上传而非重新请求
+
+**关键代码块**：
+- `main.py` `_run_rfc_upload_task()`（第1562行起）
+- 前端 `startRfcUpload()` 中 `selected_fields: []` 传空数组
+- `db_client.py` `merge_upsert()`（第123行起）
+
+
+
+---
+
+*文档更新：2026-05-07 — 通用RFC页面白屏修复（page-rfc HTML 移出 page-monitor）、页面样式统一重构、RFC 上传行数不一致遗留问题*
+
+---
+
+## 2026-05-10 重要修复与经验总结
+
+### 修复 1：RFC 上传行数不一致（最终修复）
+
+**症状**：
+- 执行 RFC 时确认对话框显示：约 **4382** 条（例如 P_WERKS=6000, SHOWLIST2 表）
+- 上传进度完成后显示：只有 **685** 行（和 P_WERKS=4000 时一样）
+- 每次上传都是第一次执行的数据量，换参数执行后上传仍用旧数据
+
+**根因**：
+
+前后端经历了三轮修复才能解决此问题：
+
+**第一轮（内存缓存，失败）**：在 `execute_rfc_config` 中保存完整 RFC 结果到内存缓存 `_rfc_execute_cache`，上传时复用。问题是缓存 key 使用 `execute_task_id`，前端可能在切换表格后丢失此 ID，导致缓存命中失败。
+
+**第二轮（config_id 作 key，失败）**：改用 `config_id` 作为缓存 key，每次执行覆盖。问题是上传时无法精确匹配——`rfc_name + client_id` 相同但 `import_params` 不同时（如 P_WERKS=4000 vs 6000），缓存命中旧数据。
+
+**第三轮（文件存储 + UUID token，成功）**：
+- Execute 时将完整 RFC 返回数据写入文件 `rfc_execute_cache/{uuid}.json`
+- 返回唯一的 `data_token` 给前端
+- 上传时前端传回 `data_token`，后端直接读文件，无需任何匹配逻辑
+- 上传完成后自动清理缓存文件
+- **关键设计原则**：缓存匹配不应依赖隐式字段（config_id、rfc_name），而应使用显式的唯一 token
+
+**修改文件**：
+- `main.py`: 用 `_rfc_execute_data_dir` 文件目录替换 `_rfc_execute_cache` 内存字典；`execute_rfc_config` 返回 `data_token`；`rfc_upload` 用 `data_token` 读取文件
+- `app.js`: 在 `_rfcUploadState` 中保存 `data_token`，上传时传递
+
+**教训**：
+1. 缓存匹配不应该依赖业务字段（rfc_name + client_id），应该用唯一 token
+2. 文件存储比内存缓存在诊断时更友好——可以直接检查 JSON 内容
+3. 同一个 SAP RFC 函数在不同参数下返回不同数据量是正常的，不应该假设两次调用结果相同
+
+### 修复 2：SQL Server 字符串截断（Error 8152/3621）— 表已存在场景
+
+**症状**：`('22001', '[Microsoft][ODBC SQL Server Driver][SQL Server]将截断字符串或二进制数据。 (8152)')`
+
+**根因**：
+- 2026-05-05 的修复（PROJECT.md 1392行）只解决了**新建表时**全表扫描确定列宽
+- 没有处理**表已存在但列宽不足**的场景——例如上次上传建表时只扫描到 50 字符，本次数据有 80 字符
+
+**解决方案** (`db_client.py`)：
+新增 `ensure_column_widths()` 方法，在写入数据前自动检查并扩展列宽：
+
+```python
+def ensure_column_widths(self, table_name, required_fields, all_rows):
+    # 1. 获取现有列的定义（INFORMATION_SCHEMA.COLUMNS）
+    # 2. 扫描全部行计算每列所需的最大长度
+    # 3. 如果 NVARCHAR 列宽不足，执行 ALTER TABLE ALTER COLUMN
+```
+
+在 `main.py` 的 `_run_rfc_upload_task` 中，表已存在分支调用此方法。
+
+**修改文件**：
+- `db_client.py`: 新增 `ensure_column_widths()` 方法
+- `main.py`: 在 `_run_rfc_upload_task` 两个路径（缓存/直接调用）的表已存在分支调用
+
+### 修复 3：前端按钮报错 "Cannot set properties of null"
+
+**症状**：点击「执行RFC」时报错 `Cannot set properties of null (setting 'disabled')`
+
+**根因**：`app.js` 中引用了 `btn-rfc-upload` 按钮，但新版 `index.html` 中上传按钮的 ID 已改为 `btn-rfc-start-upload`
+
+**修改**：
+- `app.js`: 将 `document.getElementById('btn-rfc-upload').disabled = false` 改为 `document.getElementById('btn-rfc-start-upload').disabled`
+- 移除对旧 `btn-rfc-upload` 按钮的事件绑定
+
+---
+
+*文档更新：2026-05-10 — RFC 上传行数不一致最终修复（文件存储 + UUID token）、SQL Server 截断修复（表已存在场景自动 ALTER）、前端按钮 null 引用修复*
+*文档更新：2026-05-18 — RFC 任务弹窗按钮定位修复、Excel 导出自定义目录、临时任务日期时间控件替换、编辑 RFC 配置表格参数 DOM API 重写*
+
+---
+
+## 2026-05-18 重要修复与功能增强
+
+### 功能 1：RFC 任务弹窗按钮跑到窗体外面
+
+**症状**：新建定时/临时任务弹窗中，「保存」和「取消」按钮出现在白色弹窗的右侧外面（用户截图确认按钮 x 坐标 663 超出弹窗边界 631）
+
+**根因**：
+- 任务编辑弹窗使用 CSS Grid 布局 `<div style="display:grid;grid-template-columns:100px 1fr;gap:6px;">`
+- 每行参数用一个 wrapper div 包裹 label + input，隐藏行的 wrapper div 虽然 `display:none` 但其 Grid 占位仍然存在
+- Grid 子元素的 `min-width` 默认值导致横向溢出
+
+**解决方案**：
+- **彻底放弃 CSS Grid**，改用 `<table>` 布局
+- 每个参数行改为 `<tr>`，通过行 ID 控制 `display:none/''` 的切换
+- 删除所有 wrapper div，消除 Grid 溢出来源
+- 同时加 CSS 防护：`.modal-box { max-height: 85vh; overflow: auto; box-sizing: border-box; }` 和 `.modal-box > div { min-width: 0; }`
+
+**教训**：弹窗内容优先用 `<table>` 或 block 布局，避免 CSS Grid 的 `min-width` 溢出问题。隐藏元素用 `display:none` 彻底移除布局占位。
+
+**修改文件**：`static/index.html`、`static/styles.css`
+
+---
+
+### 功能 2：Excel 导出自定义目录
+
+**需求**：RFC 定时/临时任务选择「导出Excel文件」时，增加文本框让用户自定义 Excel 文件的存放目录（留空使用默认 `rfc_exports/` 目录）
+
+**改动范围**：
+
+| 层 | 文件 | 改动 |
+|----|------|------|
+| 前端 HTML | `index.html` | 新增 `<tr id="rfc-task-export-dir-row">` 含 `<input id="rfc-task-export-dir">`，默认隐藏 |
+| 前端 JS | `app.js` | `toggleRfcTaskFields()` 在 mode==='export' 时显示该行；`saveRfcTask()` 将 export_dir 纳入 API 负载 |
+| 后端模型 | `main.py` | `RfcScheduledTaskCreate/Update`、`RfcOneTimeTaskCreate` 新增 `export_dir: Optional[str] = None` |
+| 后端存储 | `main.py` | 创建任务时持久化 `export_dir`；定时任务从 task dict 读取传递；一次性任务通过 args 传递 |
+| 后端执行 | `main.py` | `_execute_rfc_task()` 新增 `export_dir` 参数，若提供则 `Path(export_dir).mkdir(parents=True, exist_ok=True)` 并保存到该目录 |
+
+**设计原则**：前端选择导出模式时才显示目录字段，避免与上传模式的「目标表」字段混淆。
+
+---
+
+### 功能 3：临时任务执行时间改为日期+时间控件
+
+**需求**：新建临时任务时，执行时间从手动输入文本改为原生日期/时间选择器，避免格式错误（`YYYY-MM-DD HH:MM:SS` 容易打错）
+
+**改动**：
+- **HTML**：`<input type="text" id="rfc-task-datetime">` → `<input type="date" id="rfc-task-once-date">` + `<input type="time" id="rfc-task-once-time" value="02:00">`
+- **JS**：`openRfcTaskModal()` 自动填入当天日期；`saveRfcTask()` 拼接 `date + ' ' + time + ':00'` 为后端所需格式
+- **后端无需修改**：接收格式仍为 `"YYYY-MM-DD HH:MM:SS"`
+
+---
+
+### 修复 4：编辑 RFC 配置时表格参数输入框不出现（重大 Bug）
+
+**症状**：
+1. 编辑已有 RFC 配置时，导入参数和表格参数区域是空的
+2. 即使手动点击「发现接口」，表格参数点「+ 添加」后没有输入框出现
+3. 之前保存的表格参数值完全丢失（无法恢复）
+
+**根因分析（三层问题）**：
+
+**第一层：编辑时不自动发现接口**
+- `openRfcConfigModal(id)` 只填充了基本字段（名称、RFC函数名等），但**清空了**导入/表格参数区域
+- 没有自动调用「发现接口」来渲染参数输入控件
+- 用户需要手动点击「发现接口」（但不知道需要这样做）
+
+**第二层：已保存值丢失**
+- 即使手动点「发现接口」成功，`renderRfcConfigParams()` 只渲染**空白**输入框（使用元数据的默认值）
+- 之前保存的 `import_params` 和 `tables_params` 值没有恢复到输入框中
+
+**第三层：`innerHTML +=` 模式导致 DOM 引用失效**
+- `renderRfcConfigParams()` 在 forEach 循环中使用 `tablesDiv.innerHTML += ...` 追加 HTML
+- 每次 `+=` 操作：读取当前 DOM → 序列化为 HTML 字符串 → **销毁所有子元素** → 重新解析 → 创建新元素
+- 如果有 3 个表格参数，前面 2 个会被后面的 `+=` 反复销毁重建
+- 最后 `querySelectorAll` 绑定的 onclick 处理器可能引用**已失效的 DOM 节点**
+
+**解决方案（彻底重写）**：
+
+**A. 编辑时自动发现 + 值还原**：
+```javascript
+// openRfcConfigModal：编辑时
+window._rfcEditingConfig = c;  // 暂存原配置
+autoDiscoverForEdit();          // 自动发现接口
+
+// autoDiscoverForEdit：发现成功后
+renderRfcConfigParams(res);    // 渲染输入控件
+// 恢复导入参数值
+savedImport → document.querySelectorAll('[data-param]').forEach(inp => inp.value = savedImport[k])
+// 恢复表格参数行
+restoreTableParamRows(savedTables);
+```
+
+**B. 放弃 innerHTML，改用纯 DOM API**：
+
+旧方式（有 Bug）：
+```javascript
+tablesDiv.innerHTML = '<div>标题</div>';
+meta.tables.forEach(t => {
+    tablesDiv.innerHTML += '<div>...<button data-add-tr="...">+ 添加</button>...</div>';
+});
+// 问题：每次 += 都销毁重建所有子元素
+tablesDiv.querySelectorAll('[data-add-tr]').forEach(b => b.onclick = ...);
+```
+
+新方式（纯 DOM API）：
+```javascript
+tablesDiv.innerHTML = '';
+tablesDiv.appendChild(titleDiv);
+meta.tables.forEach(t => {
+    var outerDiv = document.createElement('div');
+    var addBtn = document.createElement('button');
+    addBtn.textContent = '+ 添加';
+    // 闭包直接捕获 tableMeta，无需 dataset + find 查找
+    (function(tableMeta) {
+        addBtn.onclick = function() {
+            // 直接使用 tableMeta.fields 创建输入框
+            (tableMeta.fields || []).forEach(f => {
+                var inp = document.createElement('input');
+                inp.dataset.field = f.name;
+                rowDiv.appendChild(inp);
+            });
+            container.appendChild(rowDiv);
+        };
+    })(t);
+    outerDiv.appendChild(addBtn);
+    tablesDiv.appendChild(outerDiv);
+});
+```
+
+**关键改进**：
+| 方面 | 旧方式 | 新方式 |
+|------|--------|--------|
+| DOM 构建 | `innerHTML +=`（反复销毁重建） | `createElement` + `appendChild`（一次挂载） |
+| onclick 参数传递 | `dataset` → `metaTables.find(name)`（可能匹配失败） | 闭包直接捕获 `tableMeta`（零查找） |
+| 容器 ID | `'rfc-tr-' + esc(t.name)`（HTML 实体可能不匹配） | `'rfc-tr-' + t.name`（原始名称，无转义） |
+| 可调试性 | HTML 字符串拼接，难以断点 | 逐行 DOM 操作，易于调试 |
+
+**教训**：
+1. **永远不要对实时 DOM 使用 `innerHTML +=`**：它在每次赋值时销毁并重建所有子元素，导致事件处理器和 JavaScript 引用丢失。正确做法是先拼接 HTML 字符串（`html += ...`），最后一次性 `innerHTML = html`——或者直接用 DOM API。
+2. **闭包传递数据比 attribute 查找更可靠**：`onclick` 闭包直接捕获 `tableMeta`，完全消除 `dataset` → `Array.find()` 的匹配风险。
+3. **编辑时自动恢复状态**：用户打开编辑弹窗时，应该看到和当初保存时完全一致的状态，包括所有输入值和表格行。
+
+**修改文件**：
+- `static/app.js`：新增 `autoDiscoverForEdit()`、`restoreTableParamRows()`，重写 `renderRfcConfigParams()`（表格参数部分）、更新 `openRfcConfigModal()`、`discoverRfcForConfig()`
+- `static/index.html`：JS 版本号 `?v=5` → `?v=10`
+
+---
+
+### 2026-05-19 补充：表格参数编辑器最终修复
+
+**背景**：05-18 的 DOM API 重写解决了「接口发现成功且 TABLES 参数有字段定义」时的输入框渲染问题，但实际 SAP RFC 场景里仍有一类常见情况：
+- `RFC_GET_FUNCTION_INTERFACE` 能返回 TABLE 参数名，但 `fields=[]`，没有子字段定义
+- `rfc_configs.json` 中旧配置的 `tables_params` 为空，编辑时没有任何已保存行可恢复
+- 用户点「+ 添加」时，因为字段列表为空，仍然看不到可填写的字段输入框
+
+**最终方案**：将表格参数编辑器从「依赖 SAP 元数据字段」改为「元数据字段 + 手动字段」双模式。
+
+**关键交互**：
+1. 表格参数区域始终提供 `+ 手动添加表格参数`
+2. 添加 TABLE 参数时可输入 TABLE 名和字段名列表，字段名可留空
+3. 每个 TABLE 参数区块默认至少生成一行
+4. 当字段列表为空时，每行自动生成一组「字段名 / 值」动态输入框
+5. 每行提供 `+ 字段`，允许继续添加任意字段名和值
+6. 保存时同时采集静态字段输入框（`data-field`）和动态字段输入框（`.rfc-dyn-field-name/.rfc-dyn-field-value`）
+
+**新增/重构函数（`static/app.js`）**：
+| 函数 | 作用 |
+|------|------|
+| `addDynamicRfcFieldPair(rowDiv, fieldName, value)` | 在一行中添加「字段名 / 值」输入对，支持删除 |
+| `getRfcTableFieldNamesFromBlock(block)` | 从 TABLE 区块的字段列表输入框读取字段名 |
+| `createRfcTableParamBlock(tableName, fields, rows)` | 统一创建 TABLE 参数区块，默认至少一行 |
+| `appendManualRfcTableParamButton(tablesDiv)` | 添加「手动添加表格参数」入口 |
+| `appendRfcTableParamRow(container, tableName, fields, values)` | 支持静态字段模式和动态字段模式 |
+
+**保存逻辑**：
+```javascript
+// collectRfcConfigFormData()
+// tables_params 结构保持不变：
+{
+  "SHOWLIST2": [
+    {"MATNR": "100001", "WERKS": "6000"}
+  ]
+}
+```
+
+采集规则：
+- TABLE 名来自 `[data-rfc-table-name]`
+- 静态字段来自 `input[data-field]`
+- 动态字段来自 `.rfc-dyn-field-name` + `.rfc-dyn-field-value`
+- 空行不保存，避免向 RFC 传入无意义空记录
+
+**验证结果**：
+- `node --check static/app.js` 通过
+- `GET http://localhost:8001/static/app.js?v=16` 返回 200
+- 用户浏览器实测通过：编辑 RFC 配置时可添加表格参数并保存
+
+**经验沉淀**：
+1. SAP RFC 的 TABLE 参数不能假设一定有字段元数据。`fields=[]` 时，前端必须允许手动输入字段结构。
+2. 旧配置的 `tables_params={}` 不是异常状态，编辑器仍应给用户一个可操作的空行。
+3. 动态表单应优先围绕最终保存的数据结构设计，本次保持 `tables_params: {TABLE: [rowDict]}` 不变，只重构 UI 层。
+4. 修改前端静态文件后必须同步提升 `app.js?v=`，否则浏览器缓存会让修复看起来没有生效。
+
+**修改文件**：
+- `static/app.js`：表格参数编辑器重构，支持手动 TABLE 参数和动态字段输入
+- `static/index.html`：JS 版本号 `?v=10` → `?v=16`
+
+---
+
+### 新增 API 汇总
+
+| 方法 | 路径 | 说明 | 版本 |
+|------|------|------|------|
+| POST | `/api/rfc/export` | 缓存数据直接导出 Excel（不上传数据库） | 0518 |
+| POST/GET | `/api/rfc/scheduled-tasks` | RFC 定时任务 CRUD | 0518 |
+| PUT/DELETE | `/api/rfc/scheduled-tasks/{id}` | 更新/删除 RFC 定时任务 | 0518 |
+| POST | `/api/rfc/scheduled-tasks/{id}/run` | 手动立即执行 RFC 定时任务 | 0518 |
+| POST/GET | `/api/rfc/tasks/once` | RFC 临时一次性任务 | 0518 |
+| DELETE | `/api/rfc/tasks/once/{id}` | 取消 RFC 临时任务 | 0518 |
+
+### 新增数据文件
+
+| 文件 | 说明 |
+|------|------|
+| `rfc_scheduled_tasks.json` | RFC 定时任务配置存储 |
+| `rfc_scheduled_task_logs/` | RFC 定时任务执行日志目录 |
+| `rfc_execute_cache/` | RFC 执行结果文件缓存目录 |
+| `rfc_configs.json` | RFC 配置存储 |
+
+### 当前 HTML/JS/CSS 版本
+
+| 文件 | 版本参数 | 说明 |
+|------|---------|------|
+| `app.js` | `?v=16` | 最新：表格参数编辑器支持手动 TABLE 参数 + 动态字段输入 |
+| `styles.css` | `?v=3` | 弹窗 overflow 修复 + min-width:0 |
+
+### 前端状态管理速查
+
+| 全局变量 | 用途 |
+|----------|------|
+| `window._rfcConfigs` | 缓存的 RFC 配置列表 |
+| `window._rfcConfigMeta` | 当前发现的 RFC 接口元数据 |
+| `window._rfcEditingConfig` | 编辑中的 RFC 配置（值还原用） |
+| `window._rfcUploadState` | 统一上传状态：`{tables, selectedTable, tableData, data_token, ...}` |
+| `window._rfcTasks` | 缓存的 RFC 定时/临时任务列表 |
+| `window._rfcUploadTaskId` | 当前上传任务 ID（进度轮询用） |
+| `window._rfcPollTimer` | 上传进度轮询定时器 |
+
+### 已知遗留问题
+
+1. **`innerHTML +=` 模式可能存在其他页面**：本次只修复了 `renderRfcConfigParams` 中的 `innerHTML +=` 问题。如果其他函数（如 `renderRfcResultTable`、`loadRfcConfigs` 等）使用了类似模式，可能也有潜在的 DOM 引用问题，但目前症状不明显。
+
+2. **RFC 配置编辑时离线体验有限**：`autoDiscoverForEdit()` 仍依赖 SAP 连接来获取完整接口元数据；如果发现失败，前端会回退渲染已保存的 `import_params/tables_params`，表格参数也可手动添加。但未保存过的 IMPORT 参数结构仍无法自动生成。未来可选方案：将接口元数据缓存到配置中，离线编辑不需要 SAP 连接。
+
+*文档更新：2026-05-19 — RFC 配置表格参数编辑器最终修复：支持手动添加 TABLE 参数、动态字段名/值输入、无接口字段时仍可新增参数，前端缓存版本提升至 app.js?v=16*

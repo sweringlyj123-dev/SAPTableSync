@@ -399,11 +399,23 @@ table tr:hover {
     padding: 30px;
     width: 600px;
     max-width: 90vw;
+    max-height: 85vh;
+    overflow: auto;
     box-shadow: 0 8px 32px rgba(0,0,0,0.2);
+    box-sizing: border-box;
+}
+.modal-box > div {
+    min-width: 0;
 }
 
 .modal-box h3 {
     margin-top: 0;
+}
+
+/* Ensure modal buttons are clickable above overlay */
+.modal-overlay button {
+    position: relative;
+    z-index: 1001;
 }
 
 /* ── Progress Bar ─────────────────────────────────────────── */

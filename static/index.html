@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>SAP表通用上传平台</title>
-    <link rel="stylesheet" href="/static/styles.css">
+    <link rel="stylesheet" href="/static/styles.css?v=3">
 </head>
 <body>
     <div class="sidebar">
@@ -20,6 +20,7 @@
             <a href="#" class="nav-link" data-page="clients">客户端管理</a>
             <a href="#" class="nav-link" data-page="scheduler">定时任务</a>
             <a href="#" class="nav-link" data-page="monitor">监控面板</a>
+                    <a href="#" class="nav-link" data-page="rfc">通用RFC</a>
         </nav>
     </div>
     <div class="main">
@@ -42,7 +43,8 @@
                 <option value="">请选择客户端</option>
             </select>
         </div>
-        <div class="form-row">
+        <div id="sync-param-container" style="display:none;"></div>
+	    <div class="form-row">
             <label></label>
             <span class="collapsible-header" id="sync-advanced-toggle">▸ 高级选项</span>
         </div>
@@ -56,6 +58,7 @@
         <div class="form-row" style="margin-top:15px;">
             <button class="btn-primary" id="btn-preview">预览数据</button>
             <button class="btn-success" id="btn-upload" disabled>确认上传</button>
+	            <button class="btn-secondary" id="btn-sync-export" disabled>导出Excel</button>
         </div>
         <div id="sync-msg" class="msg"></div>
     </div>
@@ -81,15 +84,44 @@
         <div class="form-row">
             <label>SAP 表名：</label>
             <input type="text" id="tbl-sap-table" placeholder="如：BSEG" style="width:200px;">
+            <select id="tbl-field-client-id" style="width:240px;margin-left:8px;">
+                <option value="">-- 选择客户端获取字段 --</option>
+            </select>
+            <button class="btn-secondary" id="btn-fetch-sap-fields" style="margin-left:8px;">获取字段</button>
         </div>
         <div class="form-row">
             <label>字段列表：</label>
             <textarea id="tbl-fields" placeholder="每行一个字段名，如：&#10;BUKRS&#10;BELNR&#10;GJAHR&#10;BUZEI&#10;HKONT&#10;DMBTR" style="width:300px;height:140px;"></textarea>
         </div>
         <div class="form-row">
+            <label></label>
+            <div id="tbl-field-picker" style="display:none;width:min(760px,100%);border:1px solid #e0e0e0;border-radius:4px;padding:8px;background:#fafafa;">
+                <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap;">
+                    <input type="text" id="tbl-field-search" placeholder="搜索字段" style="width:220px;" oninput="renderFieldPicker()">
+                    <button class="btn-mini" id="btn-fields-select-visible" type="button">选择可见</button>
+                    <button class="btn-mini" id="btn-fields-clear" type="button">清空</button>
+                    <span id="tbl-field-count" style="font-size:12px;color:#666;"></span>
+                </div>
+                <div id="tbl-field-list" style="max-height:220px;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:4px;"></div>
+            </div>
+        </div>
+        <div class="form-row">
             <label>WHERE 模板：</label>
             <input type="text" id="tbl-where" placeholder="如：BUKRS = '{bukrs}' AND BLDAT >= '{date_from}' AND BLDAT <= '{date_to}'" style="width:500px;font-family:Consolas,monospace;">
         </div>
+	        <div class="form-row">
+	            <label></label>
+	            <div id="tbl-where-builder" style="width:min(860px,100%);border:1px solid #e0e0e0;border-radius:4px;padding:8px;background:#fafafa;">
+	                <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap;">
+	                    <button class="btn-mini" id="btn-where-add" type="button">添加条件</button>
+	                    <button class="btn-mini" id="btn-where-build" type="button">生成 WHERE</button>
+	                    <button class="btn-mini" id="btn-where-parse" type="button">从模板解析</button>
+	                    <span style="font-size:12px;color:#777;">复杂条件可直接编辑上方原始模板</span>
+	                </div>
+	                <div id="tbl-where-rows"></div>
+	                <div id="tbl-where-preview" class="where-preview" style="margin-top:8px;display:none;"></div>
+	            </div>
+	        </div>
         <div class="form-row">
             <label>目标表：</label>
             <input type="text" id="tbl-target" placeholder="如：SAP_BSEG" style="width:200px;">
@@ -123,6 +155,48 @@
             </tr></thead>
             <tbody id="tbl-body"><tr><td colspan="7" class="empty">加载中...</td></tr></tbody>
         </table>
+    </div>
+
+    <!-- ── 执行同步卡片 ───────────────────────────────────────────────────── -->
+    <div class="card">
+        <h3>执行同步</h3>
+        <div class="form-row">
+            <label>表配置：</label>
+            <select id="tbl-execute-config-id" style="width:320px;">
+                <option value="">-- 选择表配置 --</option>
+            </select>
+        </div>
+        <div id="tbl-execute-card" style="display:none;">
+            <div class="form-row">
+                <label>客户端：</label>
+                <select id="tbl-execute-client-id" style="width:320px;">
+                    <option value="">-- 选择客户端 --</option>
+                </select>
+            </div>
+            <div id="tbl-execute-param-container" style="display:none;"></div>
+            <div class="form-row">
+                <label>最大行数：</label>
+                <input type="number" id="tbl-execute-max-rows" value="0" min="0" style="width:120px;"> <span style="font-size:12px;color:#888;">0=不限</span>
+            </div>
+            <div class="form-row" style="margin-top:15px;">
+                <button class="btn-primary" id="btn-tbl-preview">预览数据</button>
+                <button class="btn-success" id="btn-tbl-upload" disabled>上传到数据库</button>
+                <button class="btn-secondary" id="btn-tbl-export" disabled>导出Excel</button>
+                <span id="tbl-execute-msg" class="msg" style="display:inline;margin-left:8px;font-size:13px;color:#666;"></span>
+            </div>
+        </div>
+    </div>
+
+    <!-- ── 结果卡片 ───────────────────────────────────────────────────── -->
+    <div id="tbl-result-card" class="card" style="display:none;">
+        <h3>预览结果 <span id="tbl-preview-count" style="font-weight:normal;font-size:13px;color:#666;"></span></h3>
+        <div id="tbl-result"><div class="empty">请先点击"预览数据"</div></div>
+    </div>
+
+    <!-- ── WHERE条件预览卡片 ───────────────────────────────────────────────────── -->
+    <div id="tbl-where-card" class="card" style="display:none;">
+        <h3>WHERE 条件预览</h3>
+        <pre id="tbl-where-preview" style="background:#f5f5f5;padding:10px;border-radius:4px;font-size:12px;overflow:auto;white-space:pre-wrap;"></pre>
     </div>
 </div>
 
@@ -293,10 +367,138 @@
         <div class="stat-card"><div class="value" id="stat-fail">0</div><div class="label">失败次数</div></div>
         <div class="stat-card"><div class="value" id="stat-records">0</div><div class="label">同步记录数</div></div>
     </div>
+
     <div class="card">
         <h3>最近同步记录</h3>
         <table><thead><tr><th>时间</th><th>客户端</th><th>目标表</th><th>记录数</th><th>状态</th></tr></thead>
             <tbody id="log-body"><tr><td colspan="5" class="empty">暂无</td></tr></tbody></table>
+    </div>
+</div>
+
+<!-- ── 通用RFC ──────────────────────────────────────────────────────────── -->
+<div id="page-rfc" class="page">
+    <!-- RFC 配置列表卡片 -->
+    <div class="card">
+        <h3>RFC 配置</h3>
+        <div class="form-row">
+            <label>搜索：</label>
+            <input type="text" id="rfc-config-search" placeholder="搜索RFC配置..." style="width:200px;">
+            <button id="btn-rfc-new" class="btn-primary" style="margin-left:8px;">新建配置</button>
+        </div>
+        <div id="rfc-config-list">
+            <table>
+                <thead><tr>
+                    <th>名称</th><th>RFC函数</th><th>目标表</th><th>同步模式</th><th>状态</th><th>操作</th>
+                </tr></thead>
+                <tbody id="rfc-configs-body"><tr><td colspan="6" class="empty">加载中...</td></tr></tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- 执行RFC卡片 -->
+    <div class="card">
+        <h3>执行RFC</h3>
+        <div class="form-row">
+            <label>RFC配置：</label>
+            <select id="rfc-execute-config-id" style="width:280px;">
+                <option value="">-- 选择配置 --</option>
+            </select>
+        </div>
+        <div id="rfc-execute-card" style="display:none;">
+            <div class="form-row">
+                <label>客户端：</label>
+                <select id="rfc-execute-client-id" style="width:280px;"></select>
+            </div>
+            <div id="rfc-execute-params"></div>
+            <div class="form-row" style="margin-top:15px;">
+                <button id="btn-rfc-execute" class="btn-primary">执行RFC</button>
+                <span id="rfc-execute-msg" class="msg" style="display:inline;margin-left:8px;font-size:13px;color:#666;"></span>
+            </div>
+        </div>
+    </div>
+
+    <!-- 结果卡片 -->
+    <div id="rfc-result-card" class="card" style="display:none;">
+        <h3>RFC 结果</h3>
+        <div id="rfc-result"></div>
+        <div id="rfc-upload-card" style="display:none;margin-top:15px;border-top:1px solid #e8e8e8;padding-top:15px;">
+            <h4 style="margin:0 0 12px 0;font-size:14px;">上传到 SAP</h4>
+            <div class="form-row">
+                <label>目标表：</label>
+                <input type="text" id="rfc-upload-target" placeholder="表名" style="width:200px;">
+            </div>
+            <div class="form-row">
+                <label>同步模式：</label>
+                <select id="rfc-upload-sync-mode" style="width:150px;">
+                    <option value="merge">合并</option>
+                    <option value="replace">替换</option>
+                </select>
+            </div>
+            <div class="form-row">
+                <label>关键字段：</label>
+                <div id="rfc-upload-key-fields" style="display:inline-block;"></div>
+            </div>
+            <div class="form-row" style="margin-top:15px;">
+                <button id="btn-rfc-start-upload" class="btn-success" disabled>开始上传</button>
+                <button id="btn-rfc-export" class="btn-primary" style="margin-left:8px;" disabled>导出Excel</button>
+                <span id="rfc-upload-msg" style="font-size:13px;margin-left:8px;color:#666;"></span>
+            </div>
+        </div>
+    </div>
+
+    <!-- ── RFC 定时/临时任务 ──────────────────────────────────────────────── -->
+    <div class="card" id="rfc-task-card">
+        <h3>定时 / 临时任务</h3>
+        <div style="display:flex;gap:12px;margin-bottom:12px;">
+            <button id="btn-rfc-sched-new" class="btn-mini">新建定时任务</button>
+            <button id="btn-rfc-once-new" class="btn-mini">新建临时任务</button>
+        </div>
+        <div id="rfc-task-list">
+            <table>
+                <thead><tr>
+                    <th>名称</th><th>类型</th><th>RFC配置</th><th>输出方式</th><th>执行时间</th><th>状态</th><th>操作</th>
+                </tr></thead>
+                <tbody id="rfc-tasks-body"><tr><td colspan="7" class="empty">加载中...</td></tr></tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- ── RFC 任务编辑 Modal ──────────────────────────────────────────────── -->
+    <div id="rfc-task-modal" class="modal-overlay" style="display:none;" onclick="if(event.target===this)closeRfcTaskModal()">
+        <div class="modal-box" style="width:600px;">
+            <h3 id="rfc-task-modal-title">RFC 任务</h3>
+            <table style="width:100%;border-collapse:collapse;">
+                <tr><td style="width:100px;padding:3px 0;">任务名称:</td><td><input type="text" id="rfc-task-name" style="width:100%;padding:3px 6px;box-sizing:border-box;"></td></tr>
+                <tr><td style="padding:3px 0;">RFC配置:</td><td><select id="rfc-task-config-id" style="width:100%;padding:3px 6px;box-sizing:border-box;"></select></td></tr>
+                <tr><td style="padding:3px 0;">输出方式:</td><td><select id="rfc-task-output-mode" style="padding:3px 6px;">
+                    <option value="upload">上传到数据库</option>
+                    <option value="export">导出Excel文件</option>
+                </select></td></tr>
+                <tr id="rfc-task-target-row"><td style="padding:3px 0;">目标表:</td><td><input type="text" id="rfc-task-target-table" style="width:100%;padding:3px 6px;box-sizing:border-box;" placeholder="覆盖默认目标表（可选）"></td></tr>
+                <tr id="rfc-task-export-dir-row" style="display:none;"><td style="padding:3px 0;">存放目录:</td><td><input type="text" id="rfc-task-export-dir" style="width:100%;padding:3px 6px;box-sizing:border-box;" placeholder="留空使用默认目录（rfc_exports/）"></td></tr>
+                <tr><td style="padding:3px 0;">调度类型:</td><td><select id="rfc-task-sched-type" style="padding:3px 6px;">
+                    <option value="daily">每天</option>
+                    <option value="weekly">每周</option>
+                    <option value="monthly">每月</option>
+                    <option value="once">一次性</option>
+                </select></td></tr>
+                <tr id="rfc-task-time-row"><td style="padding:3px 0;">时间:</td><td>
+                    <input type="number" id="rfc-task-hour" value="2" min="0" max="23" style="width:50px;padding:3px 6px;"> 时
+                    <input type="number" id="rfc-task-minute" value="0" min="0" max="59" style="width:50px;padding:3px 6px;"> 分
+                </td></tr>
+                <tr id="rfc-task-weekday-row" style="display:none;"><td style="padding:3px 0;">星期:</td><td><select id="rfc-task-weekday" style="padding:3px 6px;">
+                    <option value="mon">周一</option><option value="tue">周二</option><option value="wed">周三</option>
+                    <option value="thu">周四</option><option value="fri">周五</option><option value="sat">周六</option><option value="sun">周日</option>
+                </select></td></tr>
+                <tr id="rfc-task-dom-row" style="display:none;"><td style="padding:3px 0;">日期:</td><td><input type="number" id="rfc-task-dom" value="1" min="1" max="28" style="width:60px;padding:3px 6px;"> 日</td></tr>
+                <tr id="rfc-task-datetime-row" style="display:none;"><td style="padding:3px 0;">执行时间:</td><td><input type="date" id="rfc-task-once-date" style="width:140px;padding:3px 6px;"> <input type="time" id="rfc-task-once-time" value="02:00" style="width:100px;padding:3px 6px;"></td></tr>
+            </table>
+            <div id="rfc-task-msg" style="font-size:12px;margin:8px 0;display:none;color:#666;"></div>
+            <div style="text-align:center;margin-top:12px;"><input type="hidden" id="rfc-task-edit-id" value="">
+                <button id="btn-rfc-task-save" class="btn-green" style="padding:6px 24px;">保存</button>
+                <button id="btn-rfc-task-cancel" class="btn-mini" style="padding:6px 24px;" onclick="closeRfcTaskModal()">取消</button>
+            </div>
+        </div>
     </div>
 </div>
 
@@ -334,6 +536,33 @@
         </div>
     </div>
 
-    <script src="/static/app.js?v=1"></script>
+    <script src="/static/app.js?v=32"></script>
+    <!-- RFC Config Modal -->
+    <div id="rfc-config-modal" class="modal-overlay" style="display:none;">
+        <div class="modal-box" style="width:700px;">
+            <h3 id="rfc-config-modal-title">RFC 配置</h3>
+            <div style="display:grid;grid-template-columns:100px 1fr;gap:6px;margin-bottom:12px;">
+                <div>配置名称:</div><div><input type="text" id="rfc-config-name" style="width:100%;padding:3px 6px;"></div>
+                <div>RFC函数名:</div><div><input type="text" id="rfc-config-funcname" style="width:100%;padding:3px 6px;font-family:Consolas;" placeholder="Z_RFC_READ_TABLE"></div>
+                <div>客户端:</div><div><select id="rfc-config-client-id" style="width:100%;padding:3px 6px;"><option value="">-- 选择客户端 --</option></select></div>
+                <div><button id="btn-rfc-discover" class="btn-mini" style="margin-top:4px;" onclick="discoverRfcForConfig()">发现接口</button></div><div></div>
+                <div>目标表名:</div><div><input type="text" id="rfc-config-target" style="width:100%;padding:3px 6px;font-family:Consolas;"></div>
+                <div>同步模式:</div><div><select id="rfc-config-sync-mode" style="padding:3px 6px;"><option value="merge">合并</option><option value="replace">替换</option></select></div>
+                <div>关键字段:</div><div><textarea id="rfc-config-keys" placeholder="每行一个字段名" style="width:100%;padding:3px 6px;height:48px;font-family:Consolas;font-size:12px;"></textarea></div>
+                <div>描述:</div><div><input type="text" id="rfc-config-desc" style="width:100%;padding:3px 6px;"></div>
+            </div>
+            <div id="rfc-config-import-params" style="margin-bottom:12px;max-height:200px;overflow-y:auto;border:1px solid #eee;padding:8px;border-radius:4px;"></div>
+            <div id="rfc-config-tables-params" style="margin-bottom:12px;max-height:300px;overflow-y:auto;border:1px solid #eee;padding:8px;border-radius:4px;"></div>
+                        <div id="rfc-config-field-desc-section" style="margin-bottom:12px;max-height:200px;overflow-y:auto;border:1px solid #eee;padding:8px;border-radius:4px;">
+                <div style="font-weight:bold;font-size:13px;margin-bottom:6px;">字段描述 <span style="font-weight:normal;font-size:11px;color:#999;">（每行：字段名=描述，导出Excel时显示）</span></div>
+                <textarea id="rfc-config-field-desc" placeholder="MATNR=物料编号&#10;WERKS=工厂&#10;LGORT=库存地点" style="width:100%;padding:4px 6px;height:100px;font-family:Consolas;font-size:12px;"></textarea>
+            </div>
+            <div id="rfc-config-msg" style="font-size:12px;margin-bottom:8px;display:none;color:#666;"></div>
+            <div style="text-align:right;"><input type="hidden" id="rfc-config-edit-id" value="">
+                <button id="btn-rfc-save-config" class="btn-green" onclick="saveRfcConfig()">保存</button>
+                <button id="btn-rfc-cancel-config" class="btn-mini" onclick="closeRfcConfigModal()">取消</button>
+            </div>
+        </div>
+    </div>
 </body>
 </html>

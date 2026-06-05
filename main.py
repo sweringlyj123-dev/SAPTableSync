@@ -48,6 +48,8 @@ from sap_client import (
     call_sap_read_table_all,
     get_sap_table_fields,
     estimate_wa_width,
+    discover_rfc_interface,
+    call_rfc_generic,
 )
 from db_client import DatabaseClient
 
@@ -137,6 +139,12 @@ def load_scheduled_tasks() -> List[Dict[str, Any]]:
 def save_scheduled_tasks(tasks: List[Dict[str, Any]]) -> None:
     save_json(SCHEDULED_TASKS_FILE, tasks)
 
+def load_rfc_configs() -> List[Dict[str, Any]]:
+    return load_json(RFC_CONFIGS_FILE, [])
+
+def save_rfc_configs(configs: List[Dict[str, Any]]) -> None:
+    save_json(RFC_CONFIGS_FILE, configs)
+
 # ─── FastAPI App ──────────────────────────────────────────────────────────────
 
 app = FastAPI(title="SAPTableSync", version="1.0.0")
@@ -152,7 +160,10 @@ app.add_middleware(
 # Mount static files
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-# ─── Upload progress tracking ─────────────────────────────────────────────────
+
+RFC_HISTORY_FILE = BASE_DIR / "rfc_history.json"
+RFC_MAPPINGS_FILE = BASE_DIR / "rfc_mappings.json"
+RFC_CONFIGS_FILE = BASE_DIR / "rfc_configs.json"
 
 upload_tasks: Dict[str, Dict[str, Any]] = {}
 task_lock = threading.Lock()
@@ -160,6 +171,16 @@ task_lock = threading.Lock()
 # One-time task registry
 one_time_tasks: Dict[str, Dict[str, Any]] = {}
 one_time_lock = threading.Lock()
+
+# ─── Generic RFC Call progress tracking ───────────────────────────────────────
+
+rfc_upload_tasks: Dict[str, Dict[str, Any]] = {}
+rfc_task_lock = threading.Lock()
+
+# ─── RFC Execute Data Files (persistent cache for upload reuse) ────────────────
+# Files are stored in a temp directory, cleaned up after successful upload.
+_rfc_execute_data_dir = BASE_DIR / "rfc_execute_cache"
+_rfc_execute_data_dir.mkdir(exist_ok=True)
 
 # ─── Pydantic Models ──────────────────────────────────────────────────────────
 
@@ -218,6 +239,16 @@ class SyncUploadRequest(BaseModel):
     params: Dict[str, str]
     override_max_rows: int = 0
 
+class TableFieldsDiscoverRequest(BaseModel):
+    client_id: str
+    sap_table: str
+
+class SyncExportRequest(BaseModel):
+    config_id: str
+    client_id: str
+    params: Dict[str, str] = {}
+    max_rows: int = 0
+
 class ScheduledTaskCreate(BaseModel):
     name: str
     config_id: str
@@ -248,6 +279,69 @@ class OneTimeTaskCreate(BaseModel):
     client_id: str
     params: Dict[str, str]
     run_datetime: str  # "YYYY-MM-DD HH:MM:SS"
+
+
+# ─── Generic RFC Models ───────────────────────────────────────────────────────
+
+class RfcDiscoverRequest(BaseModel):
+    rfc_name: str
+    client_id: str
+
+
+class RfcCallRequest(BaseModel):
+    rfc_name: str
+    client_id: str
+    import_params: Optional[Dict[str, Any]] = {}
+    tables_params: Optional[Dict[str, List[Dict[str, Any]]]] = {}
+
+
+class RfcUploadRequest(BaseModel):
+    rfc_name: str
+    client_id: str
+    import_params: Optional[Dict[str, Any]] = {}
+    tables_params: Optional[Dict[str, List[Dict[str, Any]]]] = {}
+    target_table: str
+    selected_fields: List[str]  # which return table fields to upload
+    result_table: str = ""      # which RFC return table to upload from
+    key_fields: List[str] = []
+    sync_mode: str = "merge"
+    data_token: Optional[str] = None  # token to read cached execute result
+
+
+class RfcConfigCreate(BaseModel):
+    name: str
+    rfc_name: str
+    client_id: str
+    import_params: Optional[Dict[str, Any]] = {}
+    tables_params: Optional[Dict[str, List[Dict[str, Any]]]] = {}
+    target_table: str
+    key_fields: List[str] = []
+    sync_mode: str = "merge"
+    enabled: bool = True
+    description: Optional[str] = ""
+    field_descriptions: Optional[Dict[str, str]] = {}
+
+
+class RfcConfigUpdate(BaseModel):
+    name: Optional[str] = None
+    rfc_name: Optional[str] = None
+    client_id: Optional[str] = None
+    import_params: Optional[Dict[str, Any]] = None
+    tables_params: Optional[Dict[str, List[Dict[str, Any]]]] = None
+    target_table: Optional[str] = None
+    key_fields: Optional[List[str]] = None
+    sync_mode: Optional[str] = None
+    enabled: Optional[bool] = None
+    description: Optional[str] = None
+    field_descriptions: Optional[Dict[str, str]] = None
+
+
+class RfcConfigExecuteRequest(BaseModel):
+    client_id: Optional[str] = None
+    import_params_override: Optional[Dict[str, Any]] = None
+    tables_params_override: Optional[Dict[str, List[Dict[str, Any]]]] = None
+    result_table: Optional[str] = None  # 指定返回哪个表格的数据
+    execute_task_id: Optional[str] = None  # 可选：指定缓存ID用于后续上传
 
 
 # ─── Frontend: Serve index.html ───────────────────────────────────────────────
@@ -339,16 +433,17 @@ async def create_client(req: ClientCreate):
 
 @app.put("/api/clients/{client_id}")
 async def update_client(client_id: str, req: ClientCreate):
-    """Update an existing client."""
+    """Update an existing client. If password is empty, keep the existing one."""
     clients = load_clients()
     for i, c in enumerate(clients):
         if c["id"] == client_id:
+            passwd = req.passwd if req.passwd else c.get("passwd", "")
             clients[i] = {
                 "id": client_id,
                 "name": req.name,
                 "client": req.client,
                 "user": req.user,
-                "passwd": req.passwd,
+                "passwd": passwd,
                 "ashost": req.ashost,
                 "sysnr": req.sysnr,
                 "lang": req.lang,
@@ -462,6 +557,109 @@ async def test_table_config(config_id: str):
         except Exception:
             pass
 
+@app.post("/api/table-fields/discover")
+async def discover_table_fields(req: TableFieldsDiscoverRequest):
+    """Fetch SAP table field metadata for table-config editing."""
+    clients = load_clients()
+    client = next((c for c in clients if c["id"] == req.client_id), None)
+    if not client:
+        raise HTTPException(status_code=404, detail="Client not found")
+    sap_table = (req.sap_table or "").strip().upper()
+    if not sap_table:
+        raise HTTPException(status_code=400, detail="SAP table name is required")
+    conn, result = _create_sap_connection_with_retry(client)
+    if not conn:
+        return result
+    try:
+        fields_meta = get_sap_table_fields(conn, sap_table)
+        if not fields_meta.get("success"):
+            return {"success": False, "message": fields_meta.get("error", "Cannot fetch SAP table structure"), "fields": []}
+        return {"success": True, "sap_table": sap_table, "fields": fields_meta.get("fields", []),
+                "message": f"SAP table {sap_table}: {len(fields_meta.get('fields',[]))} fields"}
+    finally:
+        try: conn.close()
+        except Exception: pass
+
+@app.post("/api/sync/export")
+async def sync_export(req: SyncExportRequest):
+    """
+    Export SAP data directly to Excel (no database write).
+    Reads table config, builds WHERE, calls RFC_READ_TABLE, generates Excel.
+    """
+    from io import BytesIO
+    from fastapi.responses import StreamingResponse
+    configs = load_table_configs()
+    config = next((c for c in configs if c["id"] == req.config_id), None)
+    if not config:
+        raise HTTPException(status_code=404, detail="Table config not found")
+    clients = load_clients()
+    client = next((c for c in clients if c["id"] == req.client_id), None)
+    if not client:
+        raise HTTPException(status_code=404, detail="Client not found")
+    conn, result = _create_sap_connection_with_retry(client)
+    if not conn:
+        return result
+    try:
+        options = build_options_from_template(config.get("where_template",""), req.params)
+        # max_rows: 0 means no limit; otherwise cap at the requested count
+        max_rows = req.max_rows if req.max_rows > 0 else MAX_TOTAL_ROWS
+        sap_result = call_sap_read_table_all(conn, config["sap_table"], config.get("fields",[]), options, max_total=max_rows)
+        # 获取字段中文描述
+        field_descriptions = {}
+        try:
+            fields_meta = get_sap_table_fields(conn, config["sap_table"])
+            if fields_meta.get("success"):
+                for f in fields_meta.get("fields", []):
+                    fname = f.get("FIELDNAME", "")
+                    desc = f.get("DESCRIPTION", "")
+                    if fname and desc:
+                        field_descriptions[fname] = desc
+        except Exception:
+            pass  # 描述是可选的，不影响导出
+    finally:
+        try: conn.close()
+        except Exception: pass
+    if not sap_result.get("success"):
+        raise HTTPException(status_code=500, detail=sap_result.get("error","RFC call failed"))
+    all_fields = sap_result.get("fields", [])
+    all_rows = sap_result.get("data", [])
+    # Generate Excel
+    import openpyxl
+    from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = config["sap_table"][:31]
+    hdr_font = Font(name='Arial', bold=True, color='FFFFFF', size=11)
+    hdr_fill = PatternFill(start_color='4472C4', end_color='4472C4', fill_type='solid')
+    hdr_align = Alignment(horizontal='center', vertical='center')
+    thin = Border(left=Side(style='thin'), right=Side(style='thin'), top=Side(style='thin'), bottom=Side(style='thin'))
+    # 写入表头：字段名 + 中文描述
+    for ci, fn in enumerate(all_fields, 1):
+        desc = field_descriptions.get(fn, "")
+        header_name = f"{fn} {desc}" if desc else fn
+        c = ws.cell(row=1, column=ci, value=header_name)
+        c.font, c.fill, c.alignment, c.border = hdr_font, hdr_fill, hdr_align, thin
+    row_font = Font(name='Arial', size=10)
+    row_align = Alignment(horizontal='left', vertical='center')
+    for ri, r in enumerate(all_rows, 2):
+        for ci, fn in enumerate(all_fields, 1):
+            v = r.get(fn,"")
+            c = ws.cell(row=ri, column=ci)
+            if isinstance(v, datetime.datetime): c.value, c.number_format = v, 'YYYY-MM-DD HH:MM:SS'
+            elif isinstance(v, (int,float)): c.value = v
+            elif v is None: c.value = ""
+            else: c.value = str(v)
+            c.font, c.alignment, c.border = row_font, row_align, thin
+    ws.auto_filter.ref = f"A1:{ws.cell(row=1,column=len(all_fields)).coordinate}"
+    ws.freeze_panes = 'A2'
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    fn = f"SAP_{config['sap_table']}_{ts}.xlsx"
+    from urllib.parse import quote
+    return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fn)}"})
 
 # ─── SAP Connection Helpers ───────────────────────────────────────────────────
 
@@ -1361,6 +1559,1501 @@ async def cancel_one_time_task(task_id: str):
     return {"success": True, "message": "任务已取消"}
 
 
+# ─── API: Generic RFC ─────────────────────────────────────────────────────────
+
+@app.post("/api/rfc/discover")
+async def rfc_discover(req: RfcDiscoverRequest):
+    """
+    Discover the interface metadata for an RFC function.
+    Returns IMPORT/EXPORT/TABLES parameter definitions.
+    """
+    clients = load_clients()
+    client = next((c for c in clients if c["id"] == req.client_id), None)
+    if not client:
+        raise HTTPException(status_code=404, detail="客户端不存在")
+
+    conn, result = _create_sap_connection_with_retry(client)
+    if not conn:
+        logger.warning(f"[RFC Discover] Connection failed for client {req.client_id}: {result}")
+        return result
+
+    try:
+        logger.info(f"[RFC Discover] Calling discover_rfc_interface for {req.rfc_name}")
+        meta = discover_rfc_interface(conn, req.rfc_name)
+        if not meta.get("success"):
+            logger.warning(f"[RFC Discover] Failed: {meta.get('error')}")
+        return meta
+    except Exception as e:
+        logger.error(f"[RFC Discover] Exception: {e}")
+        return {"success": False, "error": str(e), "detail": str(e)}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@app.post("/api/rfc/call")
+async def rfc_call(req: RfcCallRequest):
+    """
+    Execute an RFC call and return preview data (up to 200 rows per table).
+    No database write — purely for preview.
+    """
+    clients = load_clients()
+    client = next((c for c in clients if c["id"] == req.client_id), None)
+    if not client:
+        raise HTTPException(status_code=404, detail="客户端不存在")
+
+    conn, result = _create_sap_connection_with_retry(client)
+    if not conn:
+        return result
+
+    try:
+        r = call_rfc_generic(
+            conn,
+            rfc_name=req.rfc_name,
+            import_params=req.import_params,
+            tables_params=req.tables_params,
+        )
+        if not r.get("success"):
+            return {"success": False, "message": r.get("error", "RFC call failed")}
+
+        # Trim each table to 200 rows for preview
+        tables = {}
+        for name, t in r.get("tables", {}).items():
+            rows = t.get("rows", [])[:200]
+            tables[name] = {
+                "fields": t.get("fields", []),
+                "rows": rows,
+                "total": len(t.get("rows", [])),
+                "has_more": len(t.get("rows", [])) > 200,
+            }
+
+        # Log to history
+        _log_rfc_call(req.rfc_name, req.client_id, client.get("name", ""),
+                      {k: len(v.get("rows", [])) for k, v in tables.items()},
+                      "success", "")
+
+        return {
+            "success": True,
+            "exports": r.get("exports", {}),
+            "tables": tables,
+            "rfc_name": req.rfc_name,
+        }
+    except Exception as e:
+        logger.error(f"rfc_call error: {e}")
+        logger.error(traceback.format_exc())
+        _log_rfc_call(req.rfc_name, req.client_id, client.get("name", ""),
+                      {}, "error", str(e))
+        return {"success": False, "message": str(e)}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@app.post("/api/rfc/upload")
+async def rfc_upload(req: RfcUploadRequest):
+    """
+    Execute RFC call + upload results to database in background.
+    Returns task_id for progress polling.
+    """
+    # Try to read cached data from the execute data file
+    cached_data = None
+    data_token = req.data_token
+
+    if data_token:
+        cache_file = _rfc_execute_data_dir / f"{data_token}.json"
+        if cache_file.exists():
+            cached_data = load_json(cache_file, None)
+            if cached_data:
+                logger.info(f"[RFC Upload API] Loaded cached data from {data_token}.json, tables={list(cached_data.get('tables', {}).keys())}")
+                total_cached_rows = sum(len(t['rows']) for t in cached_data.get('tables', {}).values())
+                logger.info(f"[RFC Upload API] Cached total rows: {total_cached_rows}")
+            else:
+                logger.warning(f"[RFC Upload API] Failed to load cache file {data_token}.json")
+        else:
+            logger.warning(f"[RFC Upload API] Cache file not found: {data_token}.json")
+    else:
+        logger.warning(f"[RFC Upload API] No data_token provided, cannot use cached data")
+
+    logger.info(f"[RFC Upload API] result_table='{req.result_table}', cached={'Yes' if cached_data else 'No'}")
+
+    task_id = str(uuid.uuid4())
+
+    with rfc_task_lock:
+        rfc_upload_tasks[task_id] = {
+            "status": "running",
+            "progress": 0,
+            "phase": "Initializing...",
+            "result": None,
+            "error": None,
+        }
+
+    thread = threading.Thread(
+        target=_run_rfc_upload_task,
+        args=(task_id, req.rfc_name, req.client_id, req.import_params,
+              req.tables_params, req.target_table, req.selected_fields,
+              req.result_table, req.key_fields, req.sync_mode, cached_data, data_token),
+        daemon=True,
+    )
+    thread.start()
+
+    return {"success": True, "task_id": task_id, "message": "RFC 上传任务已启动"}
+
+
+def _run_rfc_upload_task(
+    task_id: str,
+    rfc_name: str,
+    client_id: str,
+    import_params: Dict[str, Any],
+    tables_params: Dict[str, List[Dict[str, Any]]],
+    target_table: str,
+    selected_fields: List[str],
+    result_table: str,
+    key_fields: List[str],
+    sync_mode: str,
+    cached_data: Optional[Dict[str, Any]] = None,
+    data_token: Optional[str] = None,
+):
+    """Background worker: call RFC → write to SQL Server → update progress.
+
+    If cached_data is provided (from a prior execute call), use that instead of re-calling RFC.
+    This ensures the upload uses the exact same data as the preview.
+    """
+    logger.info(f"[RFC Upload] Task started: rfc_name={rfc_name}, result_table='{result_table}', target={target_table}, has_cached={'Yes' if cached_data else 'No'}, data_token={data_token}")
+    if cached_data:
+        logger.info(f"[RFC Upload] Using cached data: tables={list(cached_data.get('tables', {}).keys())}")
+    def _update(progress: int, phase: str, **kw):
+        with rfc_task_lock:
+            t = rfc_upload_tasks.get(task_id, {})
+            t["progress"] = progress
+            t["phase"] = phase
+            for k, v in kw.items():
+                t[k] = v
+
+    try:
+        _update(5, "Connecting to SAP...")
+
+        # If we have cached data from a prior execute, use it instead of re-calling RFC
+        if cached_data:
+            logger.info(f"[RFC Upload] Using cached data instead of re-calling RFC")
+            tables_from_rfc = cached_data.get("tables", {})
+            if not tables_from_rfc:
+                _update(0, "No cached table data", status="error", error="Cached data has no tables")
+                return
+
+            logger.info(f"[RFC Upload] Cached tables keys={list(tables_from_rfc.keys())}")
+            for tk, tv in tables_from_rfc.items():
+                logger.info(f"[RFC Upload]   cached table '{tk}': fields={tv.get('fields', [])[:5]}, rows={len(tv.get('rows', []))}")
+
+            # Determine which table to use
+            if result_table and result_table in tables_from_rfc:
+                table_name = result_table
+            else:
+                table_name = next((k for k, v in tables_from_rfc.items() if v.get("rows")), None)
+
+            if not table_name:
+                _update(0, "All cached tables empty", status="error", error="All cached tables are empty")
+                return
+
+            table_data = tables_from_rfc[table_name]
+            all_fields = list(table_data.get("fields", []))
+            all_rows = list(table_data.get("rows", []))
+            total = len(all_rows)
+            _update(30, f"Using cached data: {total} rows from table {table_name}", total=total)
+
+            # Direct DB write (reuse the same logic below)
+            _update(40, "Connecting to SQL Server...")
+            cfg = load_config_dict()
+            db_config = cfg.get("db", {})
+            db = DatabaseClient()
+            db_result = db.connect(db_config)
+            if not db_result["success"]:
+                _update(0, "DB connection failed", status="error", error=db_result.get("message", "Unknown"))
+                return
+
+            _update(50, "Checking target table...")
+            if not db.table_exists(target_table):
+                if not all_fields:
+                    _update(0, "No fields to create", status="error", error="No fields available")
+                    db.close()
+                    return
+                # Scan all rows for field lengths
+                max_lens = {f: 0 for f in all_fields}
+                for row in all_rows:
+                    for f in all_fields:
+                        v = row.get(f)
+                        if isinstance(v, int): max_lens[f] = max(max_lens[f], 10)
+                        elif isinstance(v, float): max_lens[f] = max(max_lens[f], 13)
+                        elif isinstance(v, str): max_lens[f] = max(max_lens[f], len(v))
+                sap_fields = []
+                for fname in all_fields:
+                    val = (all_rows[0] if all_rows else {}).get(fname, "")
+                    if isinstance(val, int): stype, slen = "INT", "10"
+                    elif isinstance(val, float): stype, slen = "DEC", "13"
+                    else:
+                        s = str(val)
+                        computed_len = max_lens.get(fname, 0)
+                        actual_len = max(len(s), computed_len)
+                        slen = str(min(max(actual_len, 1), 4000))
+                        stype = "CHAR"
+                    sap_fields.append({"FIELDNAME": fname, "TYPE": stype, "LENGTH": slen})
+                create_result = db.create_table_from_sap_fields(target_table, sap_fields)
+                if not create_result["success"]:
+                    _update(0, "Failed to create table", status="error", error=create_result.get("message", "Unknown"))
+                    db.close()
+                    return
+            else:
+                # Table exists - ensure columns are wide enough for the data
+                _update(50, "Ensuring column widths...")
+                alter_result = db.ensure_column_widths(target_table, all_fields, all_rows)
+                if not alter_result.get("success"):
+                    logger.warning(f"Column width check failed: {alter_result.get('message')}, continuing...")
+                elif alter_result.get("altered"):
+                    logger.info(f"Altered columns: {alter_result['altered']}")
+
+            _update(70, "Writing to database...")
+            batch_size = SQL_BATCH_SIZE
+            if sync_mode == "replace":
+                write_result = db.delete_and_insert(target_table, all_fields, all_rows, "", batch_size=batch_size)
+            else:
+                write_result = db.merge_upsert(target_table, key_fields if key_fields else [], all_fields, all_rows, batch_size=batch_size)
+
+            db.close()
+            if not write_result.get("success"):
+                _update(0, "Write failed", status="error", error=write_result.get("message", "Unknown error"))
+                return
+
+            inserted = write_result.get("inserted", 0)
+            _update(100, f"Upload complete: {inserted} rows", status="completed", total_inserted=inserted,
+                    result={"success": True, "message": f"上传完成，{inserted} 行"})
+            _log_rfc_call(rfc_name, client_id, "", {table_name: total}, "success", "")
+            # Clean up cache file
+            if data_token:
+                cached_file = _rfc_execute_data_dir / f"{data_token}.json"
+                try:
+                    cached_file.unlink()
+                    logger.info(f"[RFC Upload] Cleaned up cache file {data_token}.json")
+                except Exception as e:
+                    logger.warning(f"[RFC Upload] Failed to cleanup cache: {e}")
+            return
+
+        # No cached data - call RFC directly (original logic)
+        clients = load_clients()
+        client = next((c for c in clients if c["id"] == client_id), None)
+        if not client:
+            _update(0, "Client not found", status="error", error="Client not found")
+            return
+
+        conn, sap_result = _create_sap_connection_with_retry(client)
+        if not conn:
+            _update(0, "SAP connection failed", status="error",
+                    error=sap_result.get("message", "SAP connection failed"))
+            return
+
+        _update(15, "Calling RFC...")
+        r = call_rfc_generic(conn, rfc_name, import_params, tables_params)
+
+        # Log full RFC call result
+        logger.info(f"[RFC Upload] RFC call result: success={r.get('success')}, tables_keys={list(r.get('tables', {}).keys())}")
+        for tk, tv in r.get("tables", {}).items():
+            logger.info(f"[RFC Upload]   returned table '{tk}': total_rows={len(tv.get('rows', []))}, fields={tv.get('fields', [])[:3]}")
+        if not r.get("success"):
+            logger.error(f"[RFC Upload] RFC call failed: {r.get('error')}")
+
+        # Retry once if the target table came back empty (SAP may return empty tables on first call)
+        target_table_data = r.get("tables", {}).get(result_table, {})
+        if r.get("success") and not target_table_data.get("fields") and not target_table_data.get("rows"):
+            logger.info(f"[RFC Upload] {result_table} empty on first call (fields={target_table_data.get('fields')}, rows={len(target_table_data.get('rows', []))}), retrying...")
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn2, _ = _create_sap_connection_with_retry(client)
+            if conn2:
+                logger.info(f"[RFC Upload] RETRY: calling {rfc_name} again with same params. import_params={import_params}, tables_params={tables_params}")
+                r2 = call_rfc_generic(conn2, rfc_name, import_params, tables_params)
+                logger.info(f"[RFC Upload] RETRY r2.success={r2.get('success')}, r2.tables={list(r2.get('tables', {}).keys())}")
+                for _tk2, _tv2 in r2.get("tables", {}).items():
+                    logger.info(f"[RFC Upload]   RETRY table '{_tk2}': fields={_tv2.get('fields', [])[:3]}, rows={len(_tv2.get('rows', []))}")
+                try:
+                    conn2.close()
+                except Exception:
+                    pass
+                if r2.get("success"):
+                    r = r2
+                    conn = conn2  # use the new connection going forward
+                else:
+                    conn = None
+            else:
+                conn = None
+
+        tables_from_rfc = r.get("tables", {})
+        logger.info(f"[RFC Upload] after call_rfc_generic, tables_from_rfc keys={list(tables_from_rfc.keys())}")
+        for tk, tv in tables_from_rfc.items():
+            logger.info(f"[RFC Upload]   table '{tk}': fields={tv.get('fields', [])[:5]}, rows={len(tv.get('rows', []))}")
+        if not r.get("success"):
+            _update(0, "RFC call failed", status="error", error=r.get("error", "Unknown"))
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+
+        # Use first table as upload source
+        all_tables = r.get("tables", {})
+        if not all_tables:
+            _update(0, "No table data returned", status="error",
+                    error="RFC returned no TABLE parameters")
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+
+        # Let user pick which table to upload via result_table parameter
+        # Default: first table with data
+        logger.info(f"[RFC Upload] result_table='{result_table}', all_table_keys={list(all_tables.keys())}")
+        for _tk, _tv in all_tables.items():
+            logger.info(f"[RFC Upload]   all_tables['{_tk}']: fields={_tv.get('fields', [])[:3]}, rows={len(_tv.get('rows', []))}, keys={list(_tv.keys())}")
+        if result_table and result_table in all_tables:
+            table_name = result_table
+        else:
+            table_name = next((k for k, v in all_tables.items() if v.get("rows")), None)
+        if not table_name:
+            _update(0, "All tables empty", status="error", error="All TABLE parameters are empty")
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+
+        table_data = all_tables[table_name]
+        all_fields = list(table_data.get("fields", []))
+        all_rows = list(table_data.get("rows", []))
+
+        logger.info(f"[RFC Upload] table={table_name}, table_data_keys={list(table_data.keys())}, raw_fields={all_fields}, raw_rows={len(all_rows)}")
+
+        # Filter to selected fields
+        if selected_fields:
+            logger.info(f"[RFC Upload] Filtering with selected_fields={selected_fields}")
+            # Preserve order of selected_fields
+            all_fields = [f for f in selected_fields if f in all_fields]
+            logger.info(f"[RFC Upload] After filter: all_fields={all_fields}")
+            all_rows = [
+                {k: v for k, v in row.items() if k in all_fields}
+                for row in all_rows
+            ]
+        else:
+            logger.info(f"[RFC Upload] No selected_fields, keeping all fields={all_fields}")
+
+        # Close SAP connection only after we've retrieved all needed data
+        # (we may need it again for discover_rfc_interface if target table doesn't exist)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+        total = len(all_rows)
+        _update(30, f"RFC returned {total} rows", total=total)
+
+        # Connect to DB
+        _update(40, "Connecting to SQL Server...")
+        cfg = load_config_dict()
+        db_config = cfg.get("db", {})
+        db = DatabaseClient()
+        db_result = db.connect(db_config)
+        if not db_result["success"]:
+            _update(0, "DB connection failed", status="error",
+                    error=db_result.get("message", "Unknown"))
+            return
+
+        # Auto-create target table if needed
+        _update(50, "Checking target table...")
+        if not db.table_exists(target_table):
+            logger.info(f"[RFC Upload] Target table {target_table} does not exist, creating. all_fields={all_fields}")
+            if not all_fields:
+                _update(0, "No fields to create", status="error",
+                        error="No fields available to create table")
+                db.close()
+                return
+
+            # Reconnect to SAP to get field metadata (we closed conn above)
+            sap_conn, _ = _create_sap_connection_with_retry(client)
+            sap_fields = None
+            if sap_conn:
+                try:
+                    # Try RFC interface metadata first
+                    meta = discover_rfc_interface(sap_conn, rfc_name)
+                    if meta.get("success"):
+                        for t in meta.get("tables", []):
+                            if t.get("name") == table_name and t.get("fields"):
+                                sap_fields = [
+                                    {"FIELDNAME": f["name"], "TYPE": f.get("type", "CHAR"), "LENGTH": f.get("length", "255")}
+                                    for f in t["fields"]
+                                ]
+                                logger.info(f"[RFC Upload] Using RFC interface metadata for {table_name}: {len(sap_fields)} fields")
+                                break
+                    if not sap_fields:
+                        # Fallback: get SAP table fields via RFC_READ_TABLE NO_DATA
+                        fields_meta = get_sap_table_fields(sap_conn, rfc_name)
+                        if fields_meta.get("success"):
+                            meta_by_name = {f["FIELDNAME"]: f for f in fields_meta["fields"]}
+                            sap_fields = [
+                                {"FIELDNAME": fname, "TYPE": meta_by_name[fname].get("TYPE", "CHAR"), "LENGTH": meta_by_name[fname].get("LENGTH", "255")}
+                                for fname in all_fields if fname in meta_by_name
+                            ]
+                            logger.info(f"[RFC Upload] Using get_sap_table_fields fallback: {len(sap_fields)} fields")
+                except Exception as e:
+                    logger.warning(f"[RFC Upload] SAP metadata lookup failed: {e}")
+                finally:
+                    try:
+                        sap_conn.close()
+                    except Exception:
+                        pass
+
+            if not sap_fields:
+                # Last fallback: scan ALL rows to find maximum field lengths
+                # (first row may not have the longest values, especially with capped previews)
+                logger.info("[RFC Upload] Scanning all rows for max field lengths")
+                max_lens = {f: 0 for f in all_fields}
+                for row in all_rows:
+                    for f in all_fields:
+                        v = row.get(f)
+                        if isinstance(v, int):
+                            max_lens[f] = max(max_lens[f], 10)  # INT
+                        elif isinstance(v, float):
+                            max_lens[f] = max(max_lens[f], 13)  # DECIMAL
+                        elif isinstance(v, str):
+                            max_lens[f] = max(max_lens[f], len(v))
+                sap_fields = []
+                for fname in all_fields:
+                    val = (all_rows[0] if all_rows else {}).get(fname, "")
+                    if isinstance(val, int):
+                        stype, slen = "INT", "10"
+                    elif isinstance(val, float):
+                        stype, slen = "DEC", "13"
+                    else:
+                        s = str(val)
+                        # Use max of sample length and computed max length, min 1, max 4000
+                        computed_len = max_lens.get(fname, 0)
+                        actual_len = max(len(s), computed_len)
+                        slen = str(min(max(actual_len, 1), 4000))
+                        stype = "CHAR"
+                    sap_fields.append({"FIELDNAME": fname, "TYPE": stype, "LENGTH": slen})
+                logger.info(f"[RFC Upload] Field lengths from full scan: {json.dumps(max_lens, ensure_ascii=False)}")
+
+            create_result = db.create_table_from_sap_fields(target_table, sap_fields)
+            if not create_result["success"]:
+                _update(0, "Failed to create table", status="error",
+                        error=create_result.get("message", "Unknown"))
+                db.close()
+                return
+        else:
+            # Table exists - ensure columns are wide enough for the data
+            _update(50, "Ensuring column widths...")
+            alter_result = db.ensure_column_widths(target_table, all_fields, all_rows)
+            if not alter_result.get("success"):
+                logger.warning(f"Column width check failed: {alter_result.get('message')}, continuing...")
+            elif alter_result.get("altered"):
+                logger.info(f"Altered columns: {alter_result['altered']}")
+
+        _update(70, "Writing to database...")
+        batch_size = SQL_BATCH_SIZE
+
+        if sync_mode == "replace":
+            write_result = db.delete_and_insert(
+                target_table, all_fields, all_rows, "", batch_size=batch_size,
+            )
+        else:
+            write_result = db.merge_upsert(
+                target_table,
+                key_fields if key_fields else [],
+                all_fields,
+                all_rows,
+                batch_size=batch_size,
+            )
+
+        db.close()
+
+        if not write_result.get("success"):
+            _update(0, "Write failed", status="error",
+                    error=write_result.get("message", "Unknown error"))
+            return
+
+        inserted = write_result.get("inserted", 0)
+        _update(100, f"Upload complete: {inserted} rows",
+                status="completed", total_inserted=inserted,
+                result={"success": True, "message": f"上传完成，{inserted} 行"})
+
+        _log_rfc_call(rfc_name, client_id, client.get("name", ""),
+                      {table_name: total}, "success", "")
+
+    except Exception as e:
+        logger.error(f"[RFC Upload] Task {task_id} error: {e}")
+        logger.error(traceback.format_exc())
+        _update(0, f"Error: {e}", status="error", error=str(e))
+        _log_rfc_call(rfc_name, client_id, client.get("name", "") if client else "",
+                      {}, "error", str(e))
+
+
+@app.get("/api/rfc/upload/progress/{task_id}")
+async def get_rfc_upload_progress(task_id: str):
+    """Poll RFC upload progress."""
+    with rfc_task_lock:
+        task = rfc_upload_tasks.get(task_id)
+    if not task:
+        return {"success": False, "message": "Task not found or expired"}
+    return {"success": True, **task}
+
+
+# ─── API: RFC Export to Excel ──────────────────────────────────────────────────
+
+
+class RfcExportRequest(BaseModel):
+    data_token: str
+    result_table: str = ""
+
+
+def _get_field_descriptions_by_name(conn, fields: list) -> dict:
+    """
+    Get field descriptions using DDIF_FIELDINFO_GET for a dummy table that contains
+    these fields. This works because DDIF_FIELDINFO_GET can find descriptions for
+    individual fields regardless of which table they belong to.
+    Returns dict: {FIELDNAME: DESCRIPTION}
+    """
+    if not fields:
+        return {}
+
+    texts = {}
+    # Try DDIF_FIELDINFO_GET with common table names that might contain these fields
+    # This function returns field descriptions from data elements
+    for lang in ["ZH", "E"]:
+        try:
+            # Use DDIF_FIELDINFO_GET which returns field descriptions properly encoded
+            # We try with common SAP table names that might contain the fields
+            common_tables = ["T001", "VBAK", "VBRK", "LFA1", "KNA1", "MARA", "BSEG"]
+
+            for table_name in common_tables:
+                try:
+                    result = conn.call(
+                        "DDIF_FIELDINFO_GET",
+                        TABNAME=table_name,
+                        LANGU=lang,
+                        LFIELDNAME="",
+                    )
+
+                    dfies_tab = result.get("DFIES_TAB", [])
+                    found_any = False
+                    for item in dfies_tab:
+                        fname = (item.get("FIELDNAME") or "").strip()
+                        if fname in fields:
+                            desc = (item.get("SCRTEXT_L") or item.get("SCRTEXT_M") or
+                                    item.get("SCRTEXT_S") or item.get("REPTEXT") or "").strip()
+                            if desc and fname not in texts:
+                                texts[fname] = desc
+                                found_any = True
+
+                    if found_any:
+                        logger.info(f"[RFC Export] Got {len(texts)} descriptions from DDIF_FIELDINFO_GET on {table_name} (lang={lang})")
+
+                except Exception:
+                    continue
+
+            if texts:
+                return texts
+
+        except Exception as e:
+            logger.debug(f"DDIF_FIELDINFO_GET failed: {e}")
+            continue
+
+    return {}
+
+
+@app.post("/api/rfc/export")
+async def rfc_export(req: RfcExportRequest):
+    """
+    Export RFC query result directly to Excel (no upload to SQL Server).
+    Reads cached data from the execute data file.
+    """
+    from io import BytesIO
+
+    if not req.data_token:
+        raise HTTPException(status_code=400, detail="缺少 data_token，请先执行 RFC")
+
+    cache_file = _rfc_execute_data_dir / f"{req.data_token}.json"
+    if not cache_file.exists():
+        raise HTTPException(status_code=404, detail="缓存数据已过期，请重新执行 RFC")
+
+    cached = load_json(cache_file, None)
+    if not cached:
+        raise HTTPException(status_code=404, detail="缓存数据无效")
+
+    tables = cached.get("tables", {})
+    if not tables:
+        raise HTTPException(status_code=400, detail="缓存中无表格数据")
+
+    # Pick the right table
+    if req.result_table and req.result_table in tables:
+        table_name = req.result_table
+    else:
+        table_name = next((k for k, v in tables.items() if v.get("rows")), None)
+    if not table_name:
+        raise HTTPException(status_code=400, detail="无数据可导出")
+
+    table_data = tables[table_name]
+    fields = table_data.get("fields", [])
+    rows = table_data.get("rows", [])
+
+    # 获取字段中文描述
+    field_descriptions = {}
+    clients = load_clients()
+    client_id = cached.get("client_id", "")
+
+    if client_id and fields:
+        client = next((c for c in clients if c["id"] == client_id), None)
+        if client:
+            conn, result = _create_sap_connection_with_retry(client)
+            if conn:
+                try:
+                    # 方法1：尝试用QUERY_TABLE获取描述（适用于RFC_READ_TABLE）
+                    import_params = cached.get("import_params", {})
+                    sap_table = ""
+                    for key in ("QUERY_TABLE", "TABNAME", "TABLE_NAME"):
+                        val = import_params.get(key, "")
+                        if val and val.strip():
+                            sap_table = val.strip().upper()
+                            break
+
+                    if sap_table:
+                        # 用表名获取描述（更准确）
+                        fields_meta = get_sap_table_fields(conn, sap_table)
+                        if fields_meta.get("success"):
+                            for f in fields_meta.get("fields", []):
+                                fname = f.get("FIELDNAME", "")
+                                desc = f.get("DESCRIPTION", "")
+                                if fname and desc:
+                                    field_descriptions[fname] = desc
+                            logger.info(f"[RFC Export] Got {len(field_descriptions)} descriptions from table {sap_table}")
+
+                    # 方法2：如果方法1没有获取到足够的描述，使用DD03T查询
+                    if len(field_descriptions) < len(fields) // 2:
+                        dd03t_desc = _get_field_descriptions_by_name(conn, fields)
+                        for fname, desc in dd03t_desc.items():
+                            if fname not in field_descriptions:
+                                field_descriptions[fname] = desc
+                        if dd03t_desc:
+                            logger.info(f"[RFC Export] Got {len(dd03t_desc)} more descriptions from DD03T")
+
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+    try:
+        import openpyxl
+        from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+    except ImportError:
+        # Fallback: CSV
+        import csv
+        from io import StringIO
+        output = StringIO()
+        writer = csv.writer(output)
+        # 带描述的字段名
+        header_fields = [f"{fn} {field_descriptions.get(fn, '')}" if field_descriptions.get(fn) else fn for fn in fields]
+        writer.writerow(header_fields)
+        for row in rows:
+            writer.writerow([str(row.get(f, "")) for f in fields])
+        output.seek(0)
+        filename = f"RFC_{table_name}_{datetime.date.today()}.csv"
+        return StreamingResponse(
+            iter([output.getvalue().encode('utf-8-sig')]),
+            media_type='text/csv',
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"}
+        )
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = table_name[:31]
+
+    hdr_font = Font(name='微软雅黑', bold=True, color='FFFFFF', size=11)
+    hdr_fill = PatternFill(start_color='4472C4', end_color='4472C4', fill_type='solid')
+    hdr_align = Alignment(horizontal='center', vertical='center', wrap_text=True)
+    thin = Border(
+        left=Side(style='thin'), right=Side(style='thin'),
+        top=Side(style='thin'), bottom=Side(style='thin')
+    )
+
+    # 写入表头：字段名 + 中文描述
+    for col_idx, fname in enumerate(fields, 1):
+        desc = field_descriptions.get(fname, "")
+        header_name = f"{fname} {desc}" if desc else fname
+        cell = ws.cell(row=1, column=col_idx, value=header_name)
+        cell.font = hdr_font
+        cell.fill = hdr_fill
+        cell.alignment = hdr_align
+        cell.border = thin
+
+    row_font = Font(name='微软雅黑', size=10)
+    row_align = Alignment(horizontal='left', vertical='center')
+    for row_idx, row in enumerate(rows, 2):
+        for col_idx, fname in enumerate(fields, 1):
+            val = row.get(fname, "")
+            cell = ws.cell(row=row_idx, column=col_idx)
+            if isinstance(val, datetime.datetime):
+                cell.value = val
+                cell.number_format = 'YYYY-MM-DD HH:MM:SS'
+            elif isinstance(val, (int, float)):
+                cell.value = val
+            elif val is None or val == "":
+                cell.value = ""
+            else:
+                cell.value = str(val)
+            cell.font = row_font
+            cell.alignment = row_align
+            cell.border = thin
+
+    ws.auto_filter.ref = f"A1:{ws.cell(row=1, column=len(fields)).coordinate}"
+    ws.freeze_panes = 'A2'
+
+    for col_idx, col_name in enumerate(fields, 1):
+        max_len = len(str(col_name))
+        for row in ws.iter_rows(min_row=2, max_row=min(1000, len(rows)+1), min_col=col_idx, max_col=col_idx):
+            for cell in row:
+                if cell.value:
+                    max_len = max(max_len, len(str(cell.value)))
+        ws.column_dimensions[openpyxl.utils.get_column_letter(col_idx)].width = min(max_len + 2, 40)
+
+    output = BytesIO()
+    wb.save(output)
+    output.seek(0)
+
+    filename = f"RFC_{table_name}_{datetime.date.today().isoformat()}.xlsx"
+    return StreamingResponse(
+        iter([output.getvalue()]),
+        media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"}
+    )
+
+
+# ─── RFC Scheduled & One-time Tasks ────────────────────────────────────────────
+
+RFC_SCHEDULED_TASKS_FILE = BASE_DIR / "rfc_scheduled_tasks.json"
+RFC_SCHEDULED_TASK_LOGS_DIR = BASE_DIR / "rfc_scheduled_task_logs"
+RFC_SCHEDULED_TASK_LOGS_DIR.mkdir(exist_ok=True)
+RFC_ONE_TIME_TASKS_FILE = BASE_DIR / "rfc_one_time_tasks.json"
+# Excel exports directory for scheduled tasks
+RFC_EXPORT_DIR = BASE_DIR / "rfc_exports"
+RFC_EXPORT_DIR.mkdir(exist_ok=True)
+
+
+class RfcScheduledTaskCreate(BaseModel):
+    name: str
+    rfc_config_id: str
+    schedule_type: str = "daily"  # daily / weekly / monthly
+    hour: int = 2
+    minute: int = 0
+    week_day: Optional[str] = None  # mon/tue/wed/thu/fri/sat/sun
+    day_of_month: Optional[int] = None
+    output_mode: str = "upload"  # upload / export
+    export_dir: Optional[str] = None  # custom Excel output directory
+    enabled: bool = True
+
+
+class RfcScheduledTaskUpdate(BaseModel):
+    name: Optional[str] = None
+    rfc_config_id: Optional[str] = None
+    schedule_type: Optional[str] = None
+    hour: Optional[int] = None
+    minute: Optional[int] = None
+    week_day: Optional[str] = None
+    day_of_month: Optional[int] = None
+    output_mode: Optional[str] = None
+    export_dir: Optional[str] = None
+    enabled: Optional[bool] = None
+
+
+class RfcOneTimeTaskCreate(BaseModel):
+    name: str
+    rfc_config_id: str
+    run_datetime: str  # "YYYY-MM-DD HH:MM:SS"
+    output_mode: str = "upload"  # upload / export
+    target_table_override: Optional[str] = None
+    export_dir: Optional[str] = None  # custom Excel output directory
+
+
+def load_rfc_scheduled_tasks() -> List[Dict[str, Any]]:
+    return load_json(RFC_SCHEDULED_TASKS_FILE, [])
+
+
+def save_rfc_scheduled_tasks(tasks: List[Dict[str, Any]]) -> None:
+    save_json(RFC_SCHEDULED_TASKS_FILE, tasks)
+
+
+def load_rfc_one_time_tasks() -> List[Dict[str, Any]]:
+    return load_json(RFC_ONE_TIME_TASKS_FILE, [])
+
+
+def save_rfc_one_time_tasks(tasks: List[Dict[str, Any]]) -> None:
+    save_json(RFC_ONE_TIME_TASKS_FILE, tasks)
+
+
+def _execute_rfc_task(rfc_config_id: str, output_mode: str, target_table_override: str = "", export_dir: str = "") -> Dict[str, Any]:
+    """
+    Shared execution logic for RFC scheduled/one-time tasks.
+    Loads config, executes RFC, then either uploads or exports.
+    Returns {"success": True/False, "records": N, "file": "path" | None, "message": "..."}
+    """
+    configs = load_rfc_configs()
+    config = next((c for c in configs if c["id"] == rfc_config_id), None)
+    if not config:
+        return {"success": False, "message": "RFC配置不存在"}
+
+    # Get client
+    clients = load_clients()
+    client = next((c for c in clients if c["id"] == config["client_id"]), None)
+    if not client:
+        return {"success": False, "message": "客户端不存在"}
+
+    # Connect to SAP
+    conn, sap_result = _create_sap_connection_with_retry(client)
+    if not conn:
+        return {"success": False, "message": f"SAP连接失败: {sap_result.get('message', '')}"}
+
+    try:
+        r = call_rfc_generic(
+            conn,
+            rfc_name=config["rfc_name"],
+            import_params=config.get("import_params", {}),
+            tables_params=config.get("tables_params", {}),
+        )
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    if not r.get("success"):
+        return {"success": False, "message": f"RFC调用失败: {r.get('error', '')}"}
+
+    # Pick the first table with data
+    all_tables = r.get("tables", {})
+    table_name = next((k for k, v in all_tables.items() if v.get("rows")), None)
+    if not table_name:
+        return {"success": False, "message": "RFC 返回空数据"}
+
+    table_data = all_tables[table_name]
+    all_fields = list(table_data.get("fields", []))
+    all_rows = list(table_data.get("rows", []))
+    total = len(all_rows)
+
+    if output_mode == "export":
+        # Generate Excel file
+        try:
+            import openpyxl
+            from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+        except ImportError:
+            return {"success": False, "message": "openpyxl 未安装"}
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = table_name[:31]
+        hdr_font = Font(name='微软雅黑', bold=True, color='FFFFFF', size=11)
+        hdr_fill = PatternFill(start_color='4472C4', end_color='4472C4', fill_type='solid')
+        hdr_align = Alignment(horizontal='center', vertical='center')
+        thin = Border(left=Side(style='thin'), right=Side(style='thin'), top=Side(style='thin'), bottom=Side(style='thin'))
+
+        for col_idx, col_name in enumerate(all_fields, 1):
+            cell = ws.cell(row=1, column=col_idx, value=col_name)
+            cell.font = hdr_font; cell.fill = hdr_fill; cell.alignment = hdr_align; cell.border = thin
+
+        row_font = Font(name='微软雅黑', size=10)
+        row_align = Alignment(horizontal='left', vertical='center')
+        for row_idx, row in enumerate(all_rows, 2):
+            for col_idx, fname in enumerate(all_fields, 1):
+                val = row.get(fname, "")
+                cell = ws.cell(row=row_idx, column=col_idx)
+                if isinstance(val, datetime.datetime):
+                    cell.value = val; cell.number_format = 'YYYY-MM-DD HH:MM:SS'
+                elif isinstance(val, (int, float)):
+                    cell.value = val
+                elif val is None or val == "":
+                    cell.value = ""
+                else:
+                    cell.value = str(val)
+                cell.font = row_font; cell.alignment = row_align; cell.border = thin
+
+        ws.auto_filter.ref = f"A1:{ws.cell(row=1, column=len(all_fields)).coordinate}"
+        ws.freeze_panes = 'A2'
+
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"RFC_{config['rfc_name']}_{ts}.xlsx"
+        # Use custom export directory if provided, otherwise default
+        if export_dir:
+            out_dir = Path(export_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            out_dir = RFC_EXPORT_DIR
+        filepath = out_dir / filename
+        wb.save(str(filepath))
+        logger.info(f"[RFC Task] Export saved: {filepath} ({total} rows)")
+
+        return {"success": True, "records": total, "file": str(filepath), "message": f"导出完成，{total} 行"}
+    else:
+        # Upload to database
+        target_table = target_table_override or config.get("target_table", "")
+        if not target_table:
+            return {"success": False, "message": "未指定目标表"}
+
+        cfg = load_config_dict()
+        db_config = cfg.get("db", {})
+        db = DatabaseClient()
+        db_result = db.connect(db_config)
+        if not db_result["success"]:
+            return {"success": False, "message": f"数据库连接失败: {db_result.get('message', '')}"}
+
+        # Auto-create table if needed
+        if not db.table_exists(target_table):
+            max_lens = {f: 0 for f in all_fields}
+            for row in all_rows:
+                for f in all_fields:
+                    v = row.get(f)
+                    if isinstance(v, str): max_lens[f] = max(max_lens.get(f, 0), len(v))
+            sap_fields = []
+            for fname in all_fields:
+                val = (all_rows[0] if all_rows else {}).get(fname, "")
+                if isinstance(val, int): stype, slen = "INT", "10"
+                elif isinstance(val, float): stype, slen = "DEC", "13"
+                else:
+                    slen = str(min(max(max(len(str(val)), max_lens.get(fname, 0)), 1), 4000))
+                    stype = "CHAR"
+                sap_fields.append({"FIELDNAME": fname, "TYPE": stype, "LENGTH": slen})
+            create_result = db.create_table_from_sap_fields(target_table, sap_fields)
+            if not create_result["success"]:
+                db.close()
+                return {"success": False, "message": f"建表失败: {create_result.get('message', '')}"}
+        else:
+            db.ensure_column_widths(target_table, all_fields, all_rows)
+
+        key_fields = config.get("key_fields", [])
+        sync_mode = config.get("sync_mode", "merge")
+        if sync_mode == "replace":
+            write_result = db.delete_and_insert(target_table, all_fields, all_rows, "", SQL_BATCH_SIZE)
+        else:
+            write_result = db.merge_upsert(target_table, key_fields if key_fields else [], all_fields, all_rows, SQL_BATCH_SIZE)
+        db.close()
+
+        if not write_result.get("success"):
+            return {"success": False, "message": f"写入失败: {write_result.get('message', '')}"}
+
+        inserted = write_result.get("inserted", 0)
+        return {"success": True, "records": inserted, "file": None, "message": f"上传完成，{inserted} 行"}
+
+
+# ── Scheduled Tasks API ──────────────────────────────────────────────────────
+
+@app.get("/api/rfc/scheduled-tasks", tags=["rfc-scheduled-tasks"])
+async def list_rfc_scheduled_tasks():
+    """List all RFC scheduled tasks with next_run times."""
+    tasks = load_rfc_scheduled_tasks()
+    result = []
+    for t in tasks:
+        t = dict(t)
+        job = scheduler.get_job("rfc_sched_" + t["id"])
+        t["next_run"] = job.next_run_time.isoformat() if job and job.next_run_time else None
+        result.append(t)
+    return result
+
+
+@app.post("/api/rfc/scheduled-tasks", tags=["rfc-scheduled-tasks"])
+async def create_rfc_scheduled_task(data: RfcScheduledTaskCreate):
+    """Create a new RFC scheduled task."""
+    tasks = load_rfc_scheduled_tasks()
+    task = {
+        "id": str(uuid.uuid4()),
+        "name": data.name,
+        "rfc_config_id": data.rfc_config_id,
+        "schedule_type": data.schedule_type,
+        "hour": data.hour,
+        "minute": data.minute,
+        "week_day": data.week_day,
+        "day_of_month": data.day_of_month,
+        "output_mode": data.output_mode,
+        "export_dir": data.export_dir,
+        "enabled": data.enabled,
+    }
+    tasks.append(task)
+    save_rfc_scheduled_tasks(tasks)
+    if task.get("enabled", True):
+        _add_rfc_task_to_scheduler(task)
+    return task
+
+
+@app.put("/api/rfc/scheduled-tasks/{task_id}", tags=["rfc-scheduled-tasks"])
+async def update_rfc_scheduled_task(task_id: str, data: RfcScheduledTaskUpdate):
+    """Update an RFC scheduled task."""
+    tasks = load_rfc_scheduled_tasks()
+    for i, t in enumerate(tasks):
+        if t["id"] == task_id:
+            update_data = data.model_dump(exclude_unset=True)
+            tasks[i].update(update_data)
+            save_rfc_scheduled_tasks(tasks)
+            _remove_rfc_task_from_scheduler(task_id)
+            if tasks[i].get("enabled", True):
+                _add_rfc_task_to_scheduler(tasks[i])
+            return tasks[i]
+    raise HTTPException(status_code=404, detail="Task not found")
+
+
+@app.delete("/api/rfc/scheduled-tasks/{task_id}", tags=["rfc-scheduled-tasks"])
+async def delete_rfc_scheduled_task(task_id: str):
+    """Delete an RFC scheduled task."""
+    tasks = load_rfc_scheduled_tasks()
+    new_tasks = [t for t in tasks if t["id"] != task_id]
+    if len(new_tasks) == len(tasks):
+        raise HTTPException(status_code=404, detail="Task not found")
+    save_rfc_scheduled_tasks(new_tasks)
+    _remove_rfc_task_from_scheduler(task_id)
+    return {"success": True}
+
+
+@app.post("/api/rfc/scheduled-tasks/{task_id}/run", tags=["rfc-scheduled-tasks"])
+async def run_rfc_scheduled_task_now(task_id: str):
+    """Manually trigger an RFC scheduled task immediately."""
+    tasks = load_rfc_scheduled_tasks()
+    task = next((t for t in tasks if t["id"] == task_id), None)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(_run_rfc_scheduled_task, task_id)
+    return {"success": True, "message": f"任务 '{task['name']}' 已提交执行"}
+
+
+@app.get("/api/rfc/scheduled-tasks/{task_id}/logs", tags=["rfc-scheduled-tasks"])
+async def get_rfc_task_logs(task_id: str, limit: int = 20):
+    """Get execution logs for an RFC scheduled task."""
+    log_file = RFC_SCHEDULED_TASK_LOGS_DIR / f"{task_id}.json"
+    if not log_file.exists():
+        return []
+    logs = load_json(log_file, [])
+    return logs[:limit]
+
+
+# ── One-time Tasks API ───────────────────────────────────────────────────────
+
+@app.post("/api/rfc/tasks/once", tags=["rfc-one-time-task"])
+async def create_rfc_one_time_task(data: RfcOneTimeTaskCreate):
+    """Create a one-time RFC task scheduled for a specific date/time."""
+    task_id = "rfc_once_" + str(uuid.uuid4())
+
+    try:
+        run_dt = datetime.datetime.fromisoformat(data.run_datetime)
+        run_dt_tz = run_dt.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+    except Exception:
+        return {"success": False, "message": f"日期格式错误: {data.run_datetime}，应为 YYYY-MM-DD HH:MM:SS"}
+
+    if run_dt_tz <= datetime.datetime.now(ZoneInfo("Asia/Shanghai")):
+        return {"success": False, "message": "执行时间必须晚于当前时间"}
+
+    trigger = DateTrigger(run_date=run_dt_tz)
+    scheduler.add_job(
+        _run_rfc_one_time_task,
+        trigger=trigger,
+        id=task_id,
+        args=[task_id, data.rfc_config_id, data.output_mode, data.target_table_override or "", data.export_dir or ""],
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
+
+    with one_time_lock:
+        one_time_tasks[task_id] = {
+            "id": task_id,
+            "name": data.name,
+            "rfc_config_id": data.rfc_config_id,
+            "output_mode": data.output_mode,
+            "export_dir": data.export_dir,
+            "run_datetime": run_dt_tz.strftime("%Y-%m-%d %H:%M:%S"),
+            "status": "pending",
+            "type": "rfc",
+        }
+
+    logger.info(f"[RFC OneTime] Task '{data.name}' scheduled for {run_dt_tz}")
+    return {"success": True, "task_id": task_id, "message": f"任务将于 {run_dt_tz.strftime('%Y-%m-%d %H:%M')} 执行"}
+
+
+@app.get("/api/rfc/tasks/once", tags=["rfc-one-time-task"])
+async def list_rfc_one_time_tasks():
+    """List all RFC one-time tasks."""
+    with one_time_lock:
+        all_tasks = list(one_time_tasks.values())
+    # Filter RFC-only tasks
+    rfc_tasks = [t for t in all_tasks if t.get("type") == "rfc"]
+    result = []
+    for t in rfc_tasks:
+        task_id = t["id"]
+        with task_lock:
+            upload_status = upload_tasks.get(task_id, {}).get("status", "pending")
+        result.append({**t, "status": upload_status if upload_status != "pending" else t.get("status", "pending")})
+    result.sort(key=lambda x: x.get("run_datetime", ""), reverse=True)
+    return result
+
+
+@app.delete("/api/rfc/tasks/once/{task_id}", tags=["rfc-one-time-task"])
+async def cancel_rfc_one_time_task(task_id: str):
+    """Cancel a pending RFC one-time task."""
+    if not task_id.startswith("rfc_once_"):
+        raise HTTPException(status_code=404, detail="任务不存在")
+    with one_time_lock:
+        if task_id not in one_time_tasks:
+            raise HTTPException(status_code=404, detail="任务不存在")
+
+    job_ids = [j.id for j in scheduler.get_jobs()]
+    if task_id in job_ids:
+        scheduler.remove_job(task_id)
+
+    with one_time_lock:
+        one_time_tasks[task_id]["status"] = "cancelled"
+    return {"success": True, "message": "任务已取消"}
+
+
+# ── RFC Task Scheduler Helpers ─────────────────────────────────────────────
+
+def _add_rfc_task_to_scheduler(task: Dict[str, Any]) -> None:
+    """Register an RFC scheduled task with APScheduler."""
+    job_ids = [j.id for j in scheduler.get_jobs()]
+    sched_job_id = "rfc_sched_" + task["id"]
+    if sched_job_id in job_ids:
+        scheduler.remove_job(sched_job_id)
+    if not task.get("enabled", True):
+        return
+    trigger_kwargs = {"hour": task.get("hour", 2), "minute": task.get("minute", 0)}
+    schedule_type = task.get("schedule_type", "daily")
+    if schedule_type == "daily":
+        trigger = CronTrigger(**trigger_kwargs)
+    elif schedule_type == "weekly":
+        trigger_kwargs["day_of_week"] = task.get("week_day", "mon")
+        trigger = CronTrigger(**trigger_kwargs)
+    elif schedule_type == "monthly":
+        trigger_kwargs["day"] = task.get("day_of_month", 1)
+        trigger = CronTrigger(**trigger_kwargs)
+    else:
+        trigger = CronTrigger(**trigger_kwargs)
+    scheduler.add_job(
+        _run_rfc_scheduled_task,
+        trigger=trigger,
+        id=sched_job_id,
+        args=[task["id"]],
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
+
+
+def _remove_rfc_task_from_scheduler(task_id: str) -> None:
+    """Remove an RFC scheduled task from APScheduler."""
+    job_ids = [j.id for j in scheduler.get_jobs()]
+    sched_job_id = "rfc_sched_" + task_id
+    if sched_job_id in job_ids:
+        scheduler.remove_job(sched_job_id)
+
+
+def _run_rfc_scheduled_task(task_id: str) -> None:
+    """Execute a scheduled RFC task."""
+    tasks = load_rfc_scheduled_tasks()
+    task = next((t for t in tasks if t["id"] == task_id), None)
+    if not task:
+        logger.warning(f"[RFC Scheduler] Task {task_id} not found")
+        return
+
+    rfc_config_id = task.get("rfc_config_id", "")
+    output_mode = task.get("output_mode", "upload")
+    export_dir = task.get("export_dir", "") or ""
+    logger.info(f"[RFC Scheduler] Starting task: {task['name']} (mode={output_mode})")
+
+    try:
+        result = _execute_rfc_task(rfc_config_id, output_mode, "", export_dir)
+        log_entry = {
+            "task_id": task_id,
+            "task_name": task["name"],
+            "run_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "success": result.get("success", False),
+            "message": result.get("message", ""),
+            "records": result.get("records", 0),
+            "file": result.get("file", ""),
+            "output_mode": output_mode,
+        }
+        log_file = RFC_SCHEDULED_TASK_LOGS_DIR / f"{task_id}.json"
+        existing = load_json(log_file, [])
+        existing.insert(0, log_entry)
+        existing = existing[:50]
+        save_json(log_file, existing)
+        logger.info(f"[RFC Scheduler] Task {task['name']} completed: {log_entry['message']}")
+    except Exception as e:
+        logger.error(f"[RFC Scheduler] Task {task_id} error: {e}")
+        logger.error(traceback.format_exc())
+
+
+def _run_rfc_one_time_task(task_id: str, rfc_config_id: str, output_mode: str, target_table_override: str, export_dir: str = "") -> None:
+    """Execute a one-time RFC task."""
+    logger.info(f"[RFC OneTime] Starting task {task_id} (mode={output_mode})")
+    try:
+        result = _execute_rfc_task(rfc_config_id, output_mode, target_table_override, export_dir)
+        with one_time_lock:
+            if task_id in one_time_tasks:
+                one_time_tasks[task_id]["status"] = "completed" if result.get("success") else "error"
+                one_time_tasks[task_id]["result"] = result.get("message", "")
+        logger.info(f"[RFC OneTime] Task {task_id} completed: {result.get('message', '')}")
+    except Exception as e:
+        logger.error(f"[RFC OneTime] Task {task_id} error: {e}")
+        logger.error(traceback.format_exc())
+        with one_time_lock:
+            if task_id in one_time_tasks:
+                one_time_tasks[task_id]["status"] = "error"
+                one_time_tasks[task_id]["result"] = str(e)
+
+
+# ─── API: RFC Configs ─────────────────────────────────────────────────────────
+
+@app.get("/api/rfc/configs")
+async def list_rfc_configs():
+    """Get all RFC configurations."""
+    return load_rfc_configs()
+
+
+@app.post("/api/rfc/configs")
+async def create_rfc_config(req: RfcConfigCreate):
+    """Create a new RFC configuration."""
+    configs = load_rfc_configs()
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    config = {
+        "id": str(uuid.uuid4()),
+        "name": req.name,
+        "rfc_name": req.rfc_name,
+        "client_id": req.client_id,
+        "import_params": req.import_params or {},
+        "tables_params": req.tables_params or {},
+        "target_table": req.target_table,
+        "key_fields": req.key_fields or [],
+        "sync_mode": req.sync_mode or "merge",
+        "enabled": req.enabled,
+        "description": req.description or "",
+        "field_descriptions": req.field_descriptions or {},
+        "created_at": now,
+        "updated_at": now,
+    }
+    configs.append(config)
+    save_rfc_configs(configs)
+    return {"success": True, "id": config["id"], "config": config}
+
+
+@app.put("/api/rfc/configs/{config_id}")
+async def update_rfc_config(config_id: str, req: RfcConfigUpdate):
+    """Update an existing RFC configuration."""
+    configs = load_rfc_configs()
+    for i, c in enumerate(configs):
+        if c["id"] == config_id:
+            update_data = req.model_dump(exclude_unset=True)
+            configs[i].update(update_data)
+            configs[i]["updated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            save_rfc_configs(configs)
+            return {"success": True, "config": configs[i]}
+    raise HTTPException(status_code=404, detail="RFC配置不存在")
+
+
+@app.delete("/api/rfc/configs/{config_id}")
+async def delete_rfc_config(config_id: str):
+    """Delete an RFC configuration."""
+    configs = load_rfc_configs()
+    new_configs = [c for c in configs if c["id"] != config_id]
+    if len(new_configs) == len(configs):
+        raise HTTPException(status_code=404, detail="RFC配置不存在")
+    save_rfc_configs(new_configs)
+    return {"success": True}
+
+
+@app.post("/api/rfc/configs/{config_id}/execute")
+async def execute_rfc_config(config_id: str, req: RfcConfigExecuteRequest):
+    """Execute an RFC call using a saved configuration."""
+    configs = load_rfc_configs()
+    config = next((c for c in configs if c["id"] == config_id), None)
+    if not config:
+        raise HTTPException(status_code=404, detail="RFC配置不存在")
+
+    # Determine client
+    client_id = req.client_id or config["client_id"]
+    clients = load_clients()
+    client = next((c for c in clients if c["id"] == client_id), None)
+    if not client:
+        raise HTTPException(status_code=404, detail="客户端不存在")
+
+    # Merge parameters: config defaults + overrides
+    import_params = dict(config.get("import_params", {}))
+    if req.import_params_override:
+        import_params.update(req.import_params_override)
+
+    tables_params = dict(config.get("tables_params", {}))
+    if req.tables_params_override:
+        for table_name, rows in req.tables_params_override.items():
+            if table_name in tables_params and rows:
+                tables_params[table_name] = rows
+
+    conn, result = _create_sap_connection_with_retry(client)
+    if not conn:
+        return result
+
+    try:
+        r = call_rfc_generic(
+            conn,
+            rfc_name=config["rfc_name"],
+            import_params=import_params,
+            tables_params=tables_params,
+        )
+        if not r.get("success"):
+            return {"success": False, "message": r.get("error", "RFC call failed")}
+
+        # Save full result to disk for upload reuse
+        data_token = str(uuid.uuid4())
+        cache_data = {
+            "rfc_name": config["rfc_name"],
+            "import_params": import_params,
+            "tables_params": tables_params,
+            "field_descriptions": config.get("field_descriptions", {}),
+            "tables": {},  # Full tables data
+            "client_id": client_id,
+        }
+        for name, t in r.get("tables", {}).items():
+            cache_data["tables"][name] = {
+                "fields": t.get("fields", []),
+                "rows": t.get("rows", []),  # All rows
+                "total": len(t.get("rows", [])),
+            }
+        cache_file = _rfc_execute_data_dir / f"{data_token}.json"
+        save_json(cache_file, cache_data)
+        total_rows = sum(len(t['rows']) for t in cache_data['tables'].values())
+        logger.info(f"[Execute RFC] Saved to {data_token}.json, tables={list(cache_data['tables'].keys())}, total_rows={total_rows}")
+
+        # Trim for preview (200 rows per table)
+        all_tables = {}
+        for name, t in r.get("tables", {}).items():
+            rows = t.get("rows", [])[:200]
+            all_tables[name] = {
+                "fields": t.get("fields", []),
+                "rows": rows,
+                "total": len(t.get("rows", [])),
+                "has_more": len(t.get("rows", [])) > 200,
+            }
+
+        # Determine which table to use for result
+        available_tables = list(all_tables.keys())
+        if not available_tables:
+            return {
+                "success": True,
+                "exports": r.get("exports", {}),
+                "tables": {},
+                "available_tables": [],
+                "selected_table": None,
+                "rfc_name": config["rfc_name"],
+                "target_table": config["target_table"],
+                "key_fields": config.get("key_fields", []),
+                "sync_mode": config.get("sync_mode", "merge"),
+                "field_descriptions": config.get("field_descriptions", {}),
+                "data_token": data_token,
+            }
+
+        # User can specify which table they want, or use first non-empty
+        selected_table = req.result_table if req.result_table and req.result_table in all_tables else available_tables[0]
+
+        _log_rfc_call(config["rfc_name"], client_id, client.get("name", ""),
+                      {k: len(v.get("rows", [])) for k, v in all_tables.items()},
+                      "success", "")
+
+        return {
+            "success": True,
+            "exports": r.get("exports", {}),
+            "tables": all_tables,
+            "available_tables": available_tables,
+            "selected_table": selected_table,
+            "rfc_name": config["rfc_name"],
+            "target_table": config["target_table"],
+            "key_fields": config.get("key_fields", []),
+            "sync_mode": config.get("sync_mode", "merge"),
+                "field_descriptions": config.get("field_descriptions", {}),
+            "data_token": data_token,
+        }
+    except Exception as e:
+        logger.error(f"execute_rfc_config error: {e}")
+        _log_rfc_call(config["rfc_name"], client_id, client.get("name", ""),
+                      {}, "error", str(e))
+        return {"success": False, "message": str(e)}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@app.get("/api/rfc/configs/{config_id}/interface")
+async def get_rfc_config_interface(config_id: str):
+    """Get the RFC interface metadata for a saved config's RFC function."""
+    configs = load_rfc_configs()
+    config = next((c for c in configs if c["id"] == config_id), None)
+    if not config:
+        raise HTTPException(status_code=404, detail="RFC配置不存在")
+
+    clients = load_clients()
+    client = next((c for c in clients if c["id"] == config["client_id"]), None)
+    if not client:
+        raise HTTPException(status_code=404, detail="客户端不存在")
+
+    conn, result = _create_sap_connection_with_retry(client)
+    if not conn:
+        return result
+
+    try:
+        meta = discover_rfc_interface(conn, config["rfc_name"])
+        return meta
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@app.get("/api/rfc/history")
+async def get_rfc_history(limit: int = 50):
+    """Get RFC call history."""
+    return load_json(RFC_HISTORY_FILE, [])[:limit]
+
+
+def _log_rfc_call(
+    rfc_name: str,
+    client_id: str,
+    client_name: str,
+    table_rows: Dict[str, int],
+    status: str,
+    error: str,
+):
+    """Append to RFC call history."""
+    try:
+        history = load_json(RFC_HISTORY_FILE, [])
+        history.insert(0, {
+            "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "rfc_name": rfc_name,
+            "client_id": client_id,
+            "client_name": client_name,
+            "table_rows": table_rows,
+            "status": status,
+            "error": error,
+        })
+        history = history[:200]
+        save_json(RFC_HISTORY_FILE, history)
+    except Exception as e:
+        logger.error(f"[Log] Failed to save RFC history: {e}")
+
+
 # ─── Startup ─────────────────────────────────────────────────────────────────
 
 @app.on_event("startup")
@@ -1371,6 +3064,12 @@ def on_startup():
         if task.get("enabled", True):
             add_task_to_scheduler(task)
             logger.info(f"[Startup] Registered: {task['name']} ({task['id']})")
+    logger.info("[Startup] Loading RFC scheduled tasks...")
+    rfc_tasks = load_rfc_scheduled_tasks()
+    for task in rfc_tasks:
+        if task.get("enabled", True):
+            _add_rfc_task_to_scheduler(task)
+            logger.info(f"[Startup] Registered RFC: {task['name']} ({task['id']})")
     scheduler.start()
     logger.info("[Startup] APScheduler started")
 

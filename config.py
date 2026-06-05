@@ -1,31 +1,72 @@
 """
 SAPTableSync — default configuration constants.
-Environment variables override inline defaults.
+All sensitive values (passwords) must be supplied via environment variables
+loaded from a .env file. This module will WARN (but not fail) at import time
+if required secrets are missing, so the server can start but SAP/DB
+operations will fail until credentials are provided.
+
+Create a .env file in the project root (use .env.example as template).
+DO NOT commit your .env file — it is included in .gitignore.
 """
 import os
+import logging
 from dotenv import load_dotenv
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
+
+# ─── SAP defaults ─────────────────────────────────────────────────────────────
+# Connection coordinates (host, sysnr, client, user, lang) are non-sensitive
+# configuration and may remain as empty defaults for the user to fill in.
+# Passwords MUST come from environment variables — no hardcoded fallback.
 SAP_DEFAULTS = {
-    "ashost": os.getenv("SAP_APP_SERVER", "192.168.10.9"),
-    "sysnr": os.getenv("SAP_SYSTEM_NUMBER", "02"),
-    "client": os.getenv("SAP_CLIENT", "200"),
-    "user": os.getenv("SAP_USER", "HT035"),
-    "passwd": os.getenv("SAP_PASSWORD", "HD123456"),
-    "lang": os.getenv("SAP_LANGUAGE", "ZH"),
-    "codepage": "8400",
+    "ashost":   os.getenv("SAP_APP_SERVER", ""),
+    "sysnr":    os.getenv("SAP_SYSTEM_NUMBER", ""),
+    "client":   os.getenv("SAP_CLIENT", ""),
+    "user":     os.getenv("SAP_USER", ""),
+    "passwd":   os.getenv("SAP_PASSWORD", ""),       # required, no default
+    "lang":     os.getenv("SAP_LANGUAGE", "ZH"),
+    "codepage": "8400",                               # SAP standard, not a secret
 }
 
 DB_DEFAULTS = {
-    "driver": "SQL Server",
-    "server": os.getenv("DB_SERVER", "192.168.101.18"),
-    "database": os.getenv("DB_NAME", "Toubiao"),
-    "uid": os.getenv("DB_USER", "huatech"),
-    "pwd": os.getenv("DB_PASSWORD", "huadian123"),
+    "driver":   os.getenv("DB_DRIVER", "SQL Server"),
+    "server":   os.getenv("DB_SERVER", ""),
+    "database": os.getenv("DB_NAME", ""),
+    "uid":      os.getenv("DB_USER", ""),
+    "pwd":      os.getenv("DB_PASSWORD", ""),         # required, no default
 }
 
-# SAP data type → SQL Server column type
+# ─── Secret validation ────────────────────────────────────────────────────────
+
+_REQUIRED_SECRETS = {
+    "SAP_PASSWORD": "SAP user password",
+    "DB_PASSWORD":  "SQL Server password",
+}
+
+
+def warn_if_secrets_missing() -> None:
+    """
+    Emit a one-time warning at import if any required secret env var is unset.
+    Does NOT raise — the application should still start so the user can
+    open the UI and configure credentials through the settings page.
+    """
+    missing = [name for name in _REQUIRED_SECRETS if not os.getenv(name)]
+    if missing:
+        logger.warning(
+            "Missing required environment variables: %s. "
+            "Create a .env file (see .env.example) before running "
+            "SAP or DB operations.",
+            ", ".join(missing),
+        )
+
+
+warn_if_secrets_missing()
+
+# ─── SAP data type → SQL Server column type ───────────────────────────────────
+# (non-sensitive structural mapping, unchanged)
+
 SAP_TYPE_TO_SQL = {
     # Data element types
     "CHAR": "NVARCHAR({length})",
