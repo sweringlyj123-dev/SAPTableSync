@@ -1930,3 +1930,363 @@ meta.tables.forEach(t => {
 2. **RFC 配置编辑时离线体验有限**：`autoDiscoverForEdit()` 仍依赖 SAP 连接来获取完整接口元数据；如果发现失败，前端会回退渲染已保存的 `import_params/tables_params`，表格参数也可手动添加。但未保存过的 IMPORT 参数结构仍无法自动生成。未来可选方案：将接口元数据缓存到配置中，离线编辑不需要 SAP 连接。
 
 *文档更新：2026-05-19 — RFC 配置表格参数编辑器最终修复：支持手动添加 TABLE 参数、动态字段名/值输入、无接口字段时仍可新增参数，前端缓存版本提升至 app.js?v=16*
+
+---
+
+## 2026-06-05 安全与数据完整性修复 + RFC Excel 导出
+
+本轮包含 **3 个修复分支**，合在一起涵盖了：凭证安全（C1）、数据持久化与 SQL 写入（C2 + C5）、RFC 导出功能。
+
+| 分支 | 提交 | 范围 |
+|------|------|------|
+| `fix/c1-credentials` | `559f422` | 凭证硬编码 |
+| `fix/c2-c5-data-integrity` | `0aac677` | 原子 JSON 写入 + ALTER 失败传播 |
+| `fix/rfc-excel-export-descriptions` | `2f2e694` | RFC Excel 导出带中文描述 |
+
+---
+
+### 修复 1（C1）：`config.py` 中硬编码默认凭证已清除
+
+**严重程度**：Critical（**敏感信息泄露**）
+
+**症状**：
+- `config.py` 中 `SAP_DEFAULTS["passwd"]` 默认值硬编码为 `"HD123456"`，`DB_DEFAULTS["pwd"]` 默认值为 `"huadian123"`
+- 即使不配置任何环境变量，进程也会以这两个明文凭证去连 SAP/SQL Server
+- 任何能 `git clone` 仓库或读到 `config.py` 的人都能拿到生产账号
+
+**根因**：
+历史遗留 —— 最初为了让程序"开箱即用"，把测试环境的真凭证写死在源码里，后来忘了移除。
+
+**解决方案**（`fix/c1-credentials` @ `559f422`）：
+
+1. **`config.py`** —— 移除硬编码默认值
+   ```python
+   SAP_DEFAULTS = {
+       "ashost":   os.getenv("SAP_APP_SERVER", ""),
+       "sysnr":    os.getenv("SAP_SYSTEM_NUMBER", ""),
+       "client":   os.getenv("SAP_CLIENT", ""),
+       "user":     os.getenv("SAP_USER", ""),
+       "passwd":   os.getenv("SAP_PASSWORD", ""),       # 空字符串，强制走环境变量
+       "lang":     os.getenv("SAP_LANGUAGE", "ZH"),
+       "codepage": "8400",
+   }
+   DB_DEFAULTS = {
+       "driver":   os.getenv("DB_DRIVER", "SQL Server"),
+       "server":   os.getenv("DB_SERVER", ""),
+       "database": os.getenv("DB_NAME", ""),
+       "uid":      os.getenv("DB_USER", ""),
+       "pwd":      os.getenv("DB_PASSWORD", ""),         # 空字符串，强制走环境变量
+   }
+   ```
+
+2. **`config.py`** —— 新增导入期警告，提示用户在 UI 配凭证前先建 `.env`
+   ```python
+   _REQUIRED_SECRETS = {"SAP_PASSWORD": "SAP user password", "DB_PASSWORD": "SQL Server password"}
+
+   def warn_if_secrets_missing() -> None:
+       missing = [name for name in _REQUIRED_SECRETS if not os.getenv(name)]
+       if missing:
+           logger.warning("Missing required environment variables: %s. ...", ", ".join(missing))
+
+   warn_if_secrets_missing()
+   ```
+   - 故意**不抛异常**：服务仍能起，用户能从 UI 进设置页配凭证；但 SAP/DB 实际操作会失败直到 `.env` 准备好。
+
+3. **新增 `.env.example`** —— 凭证模板（提交进仓库的是占位符，**不含真凭证**）：
+   ```ini
+   SAP_APP_SERVER=192.168.10.9
+   SAP_SYSTEM_NUMBER=02
+   SAP_CLIENT=200
+   SAP_USER=HT035
+   SAP_PASSWORD=replace_with_real_sap_password
+   SAP_LANGUAGE=ZH
+   DB_DRIVER=SQL Server
+   DB_SERVER=192.168.101.18
+   DB_NAME=Toubiao
+   DB_USER=huatech
+   DB_PASSWORD=replace_with_real_db_password
+   ```
+
+4. **`.gitignore`** —— 把 `.env`、`.env.local`、`.env.*.local` 全部加入，禁止误提交：
+   ```gitignore
+   # Environment secrets — must NEVER be committed
+   .env
+   .env.local
+   .env.*.local
+   ```
+
+**验证**：
+```bash
+grep -r "HD123456\|huadian123" --include="*.py" .       # 必须无输出
+python -c "import config"                              # 应输出 warning，但不抛异常
+ls .env                                                # 实际凭证文件（已 gitignore）
+```
+
+**用户操作**：把 `.env.example` 复制为 `.env`，填入真凭证：
+```bash
+cp .env.example .env       # Linux/macOS/Git Bash
+copy .env.example .env     # Windows cmd
+```
+
+---
+
+### 修复 2（C2）：`save_json` 改为原子写入
+
+**严重程度**：Critical（**配置 / 任务数据损坏**）
+
+**症状**：
+- 进程在 JSON 写入中途被 kill（断电、OOM、Ctrl+C、restart）后，对应 JSON 文件是**半写状态**
+- 重新启动后，`load_json()` 解析失败 → 用户的表配置 / 客户端配置 / 定时任务**全部回退到默认空状态**
+- 实测场景：开发期按 Ctrl+C 重启服务后，`clients.json` 损坏，所有客户端丢失
+
+**根因**：
+旧实现直接覆盖写：
+```python
+def save_json(path: Path, data: Any) -> None:
+    with open(path, "w", encoding="utf-8-sig") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+```
+`open(path, "w")` 会**先截断到 0 字节**再写。如果在截断后、写完前被 kill，文件就是空的或残缺的。
+
+**解决方案**（`fix/c2-c5-data-integrity` @ `0aac677`，`main.py`）：
+
+```python
+def save_json(path: Path, data: Any) -> None:
+    """
+    Atomically write JSON to `path` via tmp-file + os.replace.
+    Crash-safe: a reader will always see either the old contents or the
+    new contents, never a half-written file. On Windows, os.replace is
+    atomic for files on the same volume (rename(2) replacement).
+    """
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8-sig") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        # Best-effort cleanup of orphan tmp file
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+        raise
+```
+
+**关键步骤**：
+| 步骤 | 作用 |
+|------|------|
+| 写到 `path.tmp` | 写期间原 `path` 仍可读，仍是旧内容 |
+| `f.flush()` + `os.fsync(f.fileno())` | 把数据强制刷到磁盘（不留在 OS 缓存） |
+| `os.replace(tmp, path)` | 原子改名（POSIX rename 语义，Windows 上是 MoveFileEx + REPLACE_EXISTING） |
+| 异常时 `unlink(tmp)` | 不留孤儿 .tmp |
+
+**验证**（单元测试）：
+- roundtrip：写入 → 读回一致
+- 写入失败（不可序列化对象）→ 原文件不变、无 `.tmp` 残留、异常上抛
+- 源码含 `f.flush() + os.fsync() + os.replace()` 三件套
+
+---
+
+### 修复 3（C5）：`ensure_column_widths` 失败要大声传播，别再静默吞
+
+**严重程度**：Critical（**数据丢失/上传到错误结构**）
+
+**症状**：
+通用 RFC 上传到一张**已存在**的目标表时：
+- 如果某 NVARCHAR 列宽不够（比如上次只扫到 50 字符，本次数据 80 字符）
+- `ensure_column_widths()` 试图 `ALTER TABLE ALTER COLUMN` 扩列
+- ALTER 失败（被索引引用、锁等待、磁盘满等）
+- **旧代码只 `logger.warning(...)` 然后继续**——返回 `{"success": True, "altered": []}`
+- 上传流程接着把 80 字符的数据写进 50 字符的列 → **SQL Server Error 8152 字符串截断**或更糟的静默截断
+
+**根因**（`db_client.py:459-517` 旧实现）：
+```python
+except Exception as e:
+    logger.warning(f"Failed to alter column [{table_name}].[{fname}]: {e}")
+    # 死代码：
+    try:
+        self.cursor.execute("SELECT @@ERROR")
+    except:
+        pass
+# 循环结束后：
+return {"success": True, "altered": altered}   # ← 撒谎
+```
+
+而且 `main.py` 的 3 个调用方**明明检查了 success，看到 False 也只是 log warning 然后继续上传**：
+```python
+if not alter_result.get("success"):
+    logger.warning(f"Column width check failed: {alter_result.get('message')}, continuing...")
+elif alter_result.get("altered"):
+    logger.info(...)
+```
+
+**解决方案**（`fix/c2-c5-data-integrity` @ `0aac677`）：
+
+1. **`db_client.py` `ensure_column_widths`** —— 收集失败列表、按需返回
+   ```python
+   altered: List[str] = []
+   failures: List[Dict[str, Any]] = []
+   for fname in required_fields:
+       ...
+       try:
+           self.cursor.execute(alter_sql)
+           self.conn.commit()
+           altered.append(fname)
+       except Exception as e:
+           logger.error(...)
+           failures.append({"column": fname, "from": current_len, "to": new_len,
+                             "required": required_len, "error": str(e)})
+           try:
+               self.conn.rollback()      # 让连接对后续 ALTER 仍可用
+           except Exception:
+               pass
+
+   if failures:
+       return {"success": False, "altered": altered, "failures": failures,
+               "message": f"ALTER failed for {len(failures)} column(s) on [{table_name}]: " +
+                          ", ".join(f["column"] for f in failures)}
+   return {"success": True, "altered": altered}
+   ```
+
+2. **`main.py` 3 个调用方** —— 失败时**中止上传**，不再 warn-and-continue：
+
+   调用点 1：`_run_rfc_upload_task`（缓存路径，`main.py:~1830`）
+   ```python
+   if not alter_result.get("success"):
+       err_msg = alter_result.get("message", "Unknown alter failure")
+       _update(0, "Column alter failed", status="error", error=err_msg)
+       db.close()
+       return
+   if alter_result.get("altered"):
+       logger.info(f"Altered columns: {alter_result['altered']}")
+   ```
+
+   调用点 2：`_run_rfc_upload_task`（直调路径，`main.py:~2082`）—— 同上
+
+   调用点 3：`_execute_rfc_task`（RFC 任务路径，`main.py:~2565`）
+   ```python
+   alter_result = db.ensure_column_widths(target_table, all_fields, all_rows)
+   if not alter_result.get("success"):
+       db.close()
+       return {"success": False, "message": f"列宽调整失败: {alter_result.get('message', '')}"}
+   ```
+
+**验证**（单元测试，4/4 通过）：
+- 成功路径：`{"success": True, "altered": [...]}`
+- 全失败路径：`{"success": False, "failures": [...], "altered": []}`，并确认 `conn.rollback()` 被调用
+- 部分失败路径：`{"success": False, "altered": ["A"], "failures": [{"column": "B", ...}]}`
+- 源码扫描：3 个调用方全部去掉了 `continuing...` 字样
+
+---
+
+### 修复 4：RFC 通用页面 → Excel 导出丢失中文描述
+
+**严重程度**：Important（**功能 bug**）
+
+**症状**：
+- 在"通用RFC"页面执行一条带 `field_descriptions` 的 RFC（如 `ZYSGL_GET_DN_LIST`，配了 13 个字段的中文描述）
+- 前端表格**正确显示**了 `VKORG 销售组织`、`LFBNR 销售订单号` 等
+- 点"导出 Excel" → 下载的文件**只有英文字段名**，中文描述全没了
+- 用户在 RFC 配置表单里手填的中文描述也不出现在导出文件里
+
+**根因**：
+两条 Excel 导出路径都没读 `field_descriptions`：
+
+1. **`/api/rfc/export`**（UI 导出按钮走的接口，`main.py:2201`）—— 只在导出时反向去 SAP 查 `DDIF_FIELDINFO_GET`，而且只查 7 张硬编码常见表（T001/VBAK/VBRK/LFA1/KNA1/MARA/BSEG）。**通用 RFC 的字段（自定义 Z* 表、Z* 字段）根本不在那 7 张表里** → 查不到 → 表头就只剩英文字段名。**完全没读用户在 RFC 配置表单里手填的 `field_descriptions`**。
+
+2. **`_execute_rfc_task`**（定时/一次性任务的导出，`main.py:2495`）—— 直接 `ws.cell(value=col_name)` 写英文字段名，**连查都没查**。
+
+而 UI 查询页 (`app.js:2160`) 一直在用 `field_descriptions` 显示中文描述，所以出现了"查询时有描述、导出时没描述"的不一致。
+
+**解决方案**（`fix/rfc-excel-export-descriptions` @ `2f2e694`）：
+
+1. **`/api/rfc/export`** —— 优先级重排
+   ```python
+   # 优先级：用户在 RFC 配置中手动填写的描述 > SAP 端回查
+   field_descriptions = dict(cached.get("field_descriptions", {}) or {})
+
+   missing_fields = [f for f in fields if f and f not in field_descriptions]
+   if missing_fields and client_id and fields:
+       # ... 只有缺失字段才回退到 SAP 查
+   ```
+   - 先从 cache 文件读 `field_descriptions`（`execute_rfc_config` 早已写入）
+   - 只对没填的字段才回退到 `get_sap_table_fields` / `_get_field_descriptions_by_name`
+
+2. **`_execute_rfc_task`** —— 直接读 `config`
+   ```python
+   field_descriptions = config.get("field_descriptions", {}) or {}
+   for col_idx, col_name in enumerate(all_fields, 1):
+       desc = field_descriptions.get(col_name, "")
+       header = f"{col_name} {desc}" if desc else col_name
+       cell = ws.cell(row=1, column=col_idx, value=header)
+   ```
+
+3. 表头 `Alignment` 升级：加 `wrap_text=True`，长表头（"FIELD 中文描述"）自动换行。
+
+**验证**（单元测试，4/4 通过）：
+- 缓存里有 13 条描述 → Excel 13 个表头全部带中文
+- 缓存里缺 1 条 → SAP 兜底补齐，且**不覆盖**用户填的
+- 定时任务路径 → 用 config 里的描述
+- 没配描述 → 退化为纯字段名（不报错）
+
+**配套的 cache 文件升级**：`execute_rfc_config` 已经在 cache 文件里保存了 `field_descriptions: config.get("field_descriptions", {})`（早就有了，但导出端没读）。
+
+**部署注意**：导出之前必须先重新执行一次 RFC（让 execute 端点用新代码生成 cache）。旧的 cache 文件里没有 `field_descriptions`。
+
+---
+
+### 配套改动
+
+| 文件 | 改动 | 原因 |
+|------|------|------|
+| `config.py` | 移除硬编码密码 + 警告函数 | C1 |
+| `.env.example` | 新增 | C1 凭证模板 |
+| `.gitignore` | 加 `.env` | C1 防误提交 |
+| `main.py` `save_json` | tmp + fsync + os.replace | C2 |
+| `db_client.py` `ensure_column_widths` | 收集 failures + rollback | C5 |
+| `main.py` 3 处 `ensure_column_widths` 调用方 | 失败时 abort | C5 |
+| `main.py` `/api/rfc/export` + `_execute_rfc_task` | 读 `field_descriptions` | RFC Excel |
+
+### 风险与回滚
+
+- **C1**：如果用户没建 `.env`，启动时会有 warning，但服务**不挂**；UI 可进设置页配凭证。回滚：把硬编码默认值加回 `config.py`。
+- **C2**：原子写是兼容性增强，行为完全等价（无 `.env` 警告），但增加了 `.tmp` 临时文件写入开销（< 1ms）。
+- **C5**：行为变更 —— 之前 `success=True` 的"撒谎"返回没了，会让"日志里没改列但上传仍然成功"的旧依赖场景失败。**这是正确的**。
+- **RFC Excel**：向后兼容 —— 没配 `field_descriptions` 的 RFC 行为完全不变。
+
+### 启动方式（重要）
+
+**必须用系统 Python 启动**（装了 `pyrfc`），不能用 hermes-agent venv 里的 Python：
+```powershell
+"C:\Users\sweri\AppData\Local\Programs\Python\Python311\python.exe" "C:\Users\sweri\.openclaw\workspace\SAPTableSync\main.py"
+```
+PATH 上的 `python` 指向 `hermes-agent\venv\Scripts\python.exe`，那个 venv 设了 `include-system-site-packages = false`，找不到 `pyrfc`，启动时不会报错但 RFC 调用时会报 "pyrfc 未安装"。
+
+### 分支结构
+
+```
+main                                    (7507624 - 初始提交，未合入修复)
+├── fix/c1-credentials                  559f422  C1 凭证
+├── fix/c2-c5-data-integrity            0aac677  C2 + C5
+└── fix/rfc-excel-export-descriptions   2f2e694  RFC Excel
+```
+**main 分支未动** —— 3 个 fix 分支待测试稳定后由用户合入。
+
+### 已知未处理项
+
+来自 `obra/superpowers` 评审的 Critical / Important 级别问题，本轮**未处理**：
+- C3：API 无认证（生产部署需加）
+- C4：`delete_where` 拼接有 SQL 注入风险（应参数化）
+- C6：进度计数器语义不清（`total_inserted` 等）
+- I1：无单元测试套件（本轮每修一个 bug 写了**一次性验证脚本**就删了，应沉淀成 `tests/`）
+- 工作树里有大量 untracked 临时文件（`_debug.js` / `_patch.py` / `_extract_ids.py` / `server.log` / `static/__app_check.js` / `static/__vfy.html` 等），应清理或加 `.gitignore`
+
+---
+
+*文档更新：2026-06-05 — 三轮修复：凭证安全（.env）、数据持久化（原子 JSON + ALTER 失败传播）、RFC 导出（中文描述）。共 3 个 fix 分支、3 个提交、main 未动*
+
+---
+

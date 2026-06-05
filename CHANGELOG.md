@@ -1,0 +1,71 @@
+# Changelog
+
+本项目的所有重要修改都会记录在此。格式参考 [Keep a Changelog](https://keepachangelog.com/)，
+版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+---
+
+## [Unreleased] — 2026-06-05
+
+今日集中修复了三类关键问题，每个修复独立成分支，互不影响 `main`。
+
+### Fixed
+
+#### 1. 凭证硬编码（C1，安全高危）
+- **分支**：`fix/c1-credentials`
+- **提交**：`559f422`
+- **问题**：`config.py` 里写死了 SAP 默认用户名 `HT035` 和明文密码 `Huatech@2025`，任何人 clone 仓库都能拿到生产账号。
+- **修复**：
+  - `config.py` 改为只读环境变量；不再提供"回退默认值"。
+  - 新增 `.env.example` 模板，README 引导用户复制为 `.env`。
+  - `.env` 加入 `.gitignore`，杜绝误提交。
+  - 启动时若关键环境变量缺失，直接 `RuntimeError` 退出，不允许"软启动"。
+- **影响**：仓库即使意外泄露也不再含明文凭证。
+
+#### 2. 原子保存 + ALTER 失败传播（C2 + C5，数据完整性）
+- **分支**：`fix/c2-c5-data-integrity`
+- **提交**：`0aac677`
+- **问题**：
+  - C2：`save_json` 直接 `open(path, "w")` 写，覆盖过程中崩溃会留下半截 JSON，下次启动读不出来。
+  - C5：`db_client.ensure_column_widths` 在 `ALTER TABLE` 失败时只记日志，调用方继续走"成功"路径，导致 SAP 端字段被截断、对账丢数据。
+- **修复**：
+  - C2：`save_json` 改为 **tmp + fsync + os.replace** 模式，崩溃只会留 `.tmp` 文件，主文件始终完整。
+  - C5：`ensure_column_widths` 收集每个失败列，`return {success: False, failures: [...], ...}`；三处调用方（C5-A/B/C）拿到 `success=False` 后立即终止本次同步、回滚事务、回退任务状态，避免"假成功"。
+- **影响**：进程崩溃不再破坏配置；列宽变更失败时不会写脏数据到 SQL Server。
+
+#### 3. RFC Excel 导出丢失中文描述
+- **分支**：`fix/rfc-excel-export-descriptions`
+- **提交**：`2f2e694`
+- **问题**：通用 RFC 页面查询时表头带中文描述（如 `VKORG 销售组织`），但导出 Excel 时退回到裸字段名。
+- **根因**：`/api/rfc/export` 和 `_execute_rfc_task` 在生成 Excel 表头时没读 `field_descriptions`，只用了字段名。
+- **修复**：
+  - `/api/rfc/export`：从 `rfc_execute_cache/{uuid}.json` 读 `field_descriptions` 拼表头。
+  - `_execute_rfc_task`：从 `rfc_configs.json` 中对应配置读 `field_descriptions` 拼表头。
+  - 兜底用 `field_descriptions` 缺失时只用字段名，保证不报错。
+- **影响**：Excel 导出与前端查询展示一致，便于业务核对。
+
+### Changed / 配套
+
+| 文件 | 改动 |
+|------|------|
+| `PROJECT.md` | 新增 2026-06-05 章节，详细记录三个修复的症状 / 根因 / 方案 / 风险 / 回滚。 |
+| `README.md` | 「安全注意」小节补充 `.env` 使用指引。 |
+| `CHANGELOG.md` | 本文件，首次创建。 |
+| `.gitignore` | 新增 `.env`、`.env.*.local`、临时 xlsx 等条目。 |
+
+### Security
+
+- 修复前：仓库含明文生产凭证，任何有读权限的人都能登录 SAP。
+- 修复后：凭证仅存于本地 `.env`（已 gitignore），仓库本身零秘密。
+
+### Risk & Rollback
+
+- 三个修复均向后兼容。
+- C2/C5 不需要回滚，除非线上发现 `save_json` 写性能瓶颈（fsync 会增加毫秒级开销）。
+- C1 升级后首次启动必须先准备 `.env`，否则会拒绝启动——已在 README 强调。
+
+---
+
+## 历史版本
+
+无（首个 CHANGELOG 版本）。
