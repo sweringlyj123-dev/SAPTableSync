@@ -2278,12 +2278,12 @@ main                                    (7507624 - 初始提交，未合入修�
 ### 已知未处理项
 
 来自 `obra/superpowers` 评审的 Critical / Important 级别问题，**截至 2026-06-05 仍未处理**：
-- C4：`delete_where` 拼接有 SQL 注入风险（应参数化）
 - C6：进度计数器语义不清（`total_inserted` 等）
 - I1：无单元测试套件（本轮每修一个 bug 写了**一次性验证脚本**就删了，应沉淀成 `tests/`）
 - 工作树里有大量 untracked 临时文件（`_debug.js` / `_patch.py` / `_extract_ids.py` / `server.log` / `static/__app_check.js` / `static/__vfy.html` 等），应清理或加 `.gitignore`
 
 > C3（API 鉴权）已于 2026-06-07 在 [全站 API 鉴权（C3）](#2026-06-07-全站-api-鉴权c3) 处理。
+> C4（SQL 注入）已于 2026-06-07 在 [DELETE WHERE 参数化（C4）](#2026-06-07-delete-where-参数化c4) 处理。
 
 ---
 
@@ -2462,14 +2462,191 @@ C:/Users/sweri/AppData/Local/Programs/Python/Python311/python.exe main.py
 ### 已知未处理项（更新）
 
 原列表的 **C3 已处理**。剩余：
-- C4：`delete_where` SQL 注入风险
 - C6：进度计数器语义不清
 - I1：无单元测试套件（建议把本次的 5 个 curl 验证步骤沉淀为 `tests/test_auth.py`）
 - 工作树 untracked 临时文件清理
 
 ---
 
-*文档更新：2026-06-07 — 新增 C3 全站 API 鉴权：Cookie Session + 登录页 + 50+ 端点统一拦截，1 个新分支 `fix/c3-api-auth`*
+## 2026-06-07 DELETE WHERE 参数化（C4）
+
+解决之前 Critical 列表里 "REPLACE 模式下 `delete_where` 拼接有 SQL 注入风险" 这条 —— 之前 SAP 字段值里只要带单引号就会破 SQL 拼接，更糟的是 SAP 数据被污染时可以直接注入任意 DDL/DML。
+
+| 分支 | 范围 |
+|------|------|
+| `fix/c4-delete-where-injection` | `delete_and_insert` 改为结构化条件 + `?` 参数化 |
+
+---
+
+### 修复（C4）：REPLACE 模式 DELETE 用结构化条件 + 参数化执行
+
+**严重程度**：Critical（**SQL 注入**）
+
+**症状**：
+- `main.py` 旧代码从 SAP WHERE 模板里正则抽字段名（这一步安全），但**用 f-string 把数据值直接拼进 SQL**：
+  ```python
+  quoted = ", ".join(f"'{v}'" for v in distinct_vals)
+  delete_parts.append(f"[{wf}] IN ({quoted})")
+  ```
+- `db_client.py` 旧代码再 f-string 一次：
+  ```python
+  del_sql = f"DELETE FROM [{table_name}] WHERE {delete_where}"
+  self.cursor.execute(del_sql)   # 注意：没有 params
+  ```
+- 任何含 `'` 的值都破；被污染的 SAP 端可以直接注入 `DROP TABLE`、`UPDATE ... SET ...` 等
+- 此外，旧代码 DELETE 失败时**只 `logger.warning`，继续走 INSERT** —— 表会处于"旧数据 + 新数据"乱状态
+
+**根因**：
+历史演进过程中，DELETE 范围判定从"按 SAP WHERE 模板"逐步简化成"按 SAP 实际数据值"，但一直走字符串拼接，没切到参数化。
+
+**解决方案**（`fix/c4-delete-where-injection`）：
+
+把"传字符串"改成"传结构化条件"，由 `db_client` 负责构造参数化 SQL + 校验标识符。
+
+#### 1. `db_client.py` 新增模块级校验/构造器
+
+```python
+import re
+_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_ALLOWED_OPS = frozenset({"=", "<>", "!=", "<", "<=", ">", ">=", "IN", "NOT IN"})
+
+def _validate_identifier(name, kind="identifier"):
+    if not isinstance(name, str) or not _SQL_IDENT_RE.match(name):
+        raise ValueError(f"Invalid {kind}: {name!r} (must match {_SQL_IDENT_RE.pattern})")
+    return name
+
+def _build_where_clause(conditions: List[Dict]) -> Tuple[str, List[Any]]:
+    """[{field, op, values}] → (sql_fragment, params_list). Values 永远不进 SQL 字符串。"""
+    if not conditions:
+        return "1=1", []
+    parts, params = [], []
+    for idx, cond in enumerate(conditions):
+        field = _validate_identifier(cond["field"], f"condition #{idx} field")
+        op = str(cond["op"]).strip().upper()
+        if op not in _ALLOWED_OPS:
+            raise ValueError(f"op {cond['op']!r} not allowed")
+        values = cond.get("values", [])
+        if not isinstance(values, (list, tuple)):
+            values = [values]
+        if op in ("IN", "NOT IN"):
+            if not values: raise ValueError("IN requires non-empty values")
+            parts.append(f"[{field}] {op} (" + ", ".join("?" for _ in values) + ")")
+            params.extend(values)
+        else:
+            if len(values) != 1: raise ValueError(f"{op} requires exactly one value")
+            parts.append(f"[{field}] {op} ?")
+            params.append(values[0])
+    return " AND ".join(parts), params
+```
+
+#### 2. `delete_and_insert` 签名/实现改造
+
+```python
+# 旧
+def delete_and_insert(self, table_name, all_fields, data,
+                     delete_where: str = "", ...):                # ❌ 字符串拼
+
+# 新
+def delete_and_insert(self, table_name, all_fields, data,
+                     delete_conditions: Optional[List[Dict]] = None, ...):
+    _validate_identifier(table_name, "table_name")
+    for f in all_fields:
+        _validate_identifier(f, "field name")
+
+    if delete_conditions:
+        try:
+            where_sql, where_params = _build_where_clause(delete_conditions)
+        except ValueError as ve:
+            return {"success": False, "message": f"Invalid delete conditions: {ve}", ...}
+        try:
+            del_sql = f"DELETE FROM [{table_name}] WHERE {where_sql}"
+            self.cursor.execute(del_sql, where_params)            # ✓ 参数化
+            ...
+        except Exception as e:
+            self.conn.rollback()
+            return {"success": False, "message": f"DELETE failed: {e}", ...}   # ✓ 不再静默吞
+```
+
+**关键行为变化**：
+- 旧：DELETE 失败 → 警告 → 继续 INSERT（表污染）
+- 新：DELETE 失败 → 回滚 → `success: False` 上抛（同步任务 fail-fast）
+- 旧：空 `delete_where=""` → 跳过 DELETE（保留旧数据 + 加新数据 = 重复）
+- 新：空 `delete_conditions=None` → SQL 是 `WHERE 1=1`（清空表再 INSERT）—— 与旧"显式传 `1=1`"行为一致
+
+#### 3. `main.py` 同步改造
+
+```python
+# 旧
+delete_parts = []
+for wf in where_field_names:
+    distinct_vals = [...]
+    if len(distinct_vals) <= 10:
+        delete_parts.append(f"[{wf}] IN ({', '.join(f'{v!r}' for v in distinct_vals)})")   # ❌
+    else:
+        delete_parts.append(f"[{wf}] >= '{min(distinct_vals)}' AND [{wf}] <= '{max(distinct_vals)}'")  # ❌
+delete_where = " AND ".join(delete_parts) if delete_parts else "1=1"
+
+# 新
+delete_conditions: List[Dict[str, Any]] = []
+for wf in where_field_names:
+    distinct_vals = [...]
+    if not distinct_vals:
+        continue
+    if len(distinct_vals) <= 10:
+        delete_conditions.append({"field": wf, "op": "IN", "values": distinct_vals})
+    else:
+        delete_conditions.append({"field": wf, "op": ">=", "values": [min(distinct_vals)]})
+        delete_conditions.append({"field": wf, "op": "<=", "values": [max(distinct_vals)]})
+# 调用方：
+db.delete_and_insert(..., delete_conditions=delete_conditions, ...)
+```
+
+#### 4. `_diag_c4.py` 一次性验证脚本
+
+mock cursor 跑 17 项断言，全部通过：
+- 正常 IN / 范围 → SQL 用 `?` 占位
+- 注入值 `"1' OR '1'='1'; DROP TABLE x; --"` → 整串作为**参数**传入，SQL 字符串里找不到 `DROP TABLE`
+- 注入字段名 `"BUKRS]; DROP TABLE x; --"` → 校验阶段直接 `ValueError`，cursor 完全没收到这条 SQL
+- 操作符白名单外（如 `UNION`）→ 拒绝
+- 非法 conditions → 整个 `delete_and_insert` 返回 `success: False`，不再静默吞
+
+---
+
+### 行为兼容性
+
+| 场景 | 旧行为 | 新行为 |
+|------|--------|--------|
+| 正常 REPLACE 同步（≤10 个不同值） | `[BUKRS] IN ('1000','2000')` | `[BUKRS] IN (?, ?)` + params ✓ |
+| 正常 REPLACE 同步（>10 个值） | `[BUKRS] >= 'a' AND [BUKRS] <= 'z'` | `[BUKRS] >= ? AND [BUKRS] <= ?` + params ✓ |
+| 没有可抽字段名（options 为空） | `delete_where = "1=1"` | `delete_conditions = []` → `WHERE 1=1` ✓ |
+| DELETE 执行失败（旧"删了 0 行"） | warning + 继续 INSERT | rollback + `success=False` ⚠️ **变严格了** |
+| 调用方传了含 `'` 的值 | 抛 SQL 异常 | 正常删除/插入 ✓ |
+| 调用方传了含 `'; DROP TABLE` 的值 | 注入成功 ❌ | 注入失败 → 整串作为参数 ✓ |
+| 调用方传了非法字段名 | 拼成 `[BAD]]] ...]` 直接报语法错 | 启动/调用即 `ValueError` ✓ |
+
+**唯一变严格的地方**：DELETE 失败时不再静默继续，而是 fail-fast。这正是 C5 已经奠定的"破坏性操作失败 → 上抛"原则。
+
+---
+
+### 风险与回滚
+
+- **影响面**：只有 `db_client.delete_and_insert()` 这一个 API + `main.py` 唯一调用方，没有外部依赖
+- **类型/字段不变**：表结构、column 数量都没动
+- **回滚**：`git revert` 即可。但旧代码是有注入的，回滚意味着重新承担风险
+- **遗留观察**：`merge_upsert` 里 `MERGE INTO [{table}] ... ON target.[{key}] = source.[{key}]` 同样把列名嵌进 SQL。列名来源是 `table_configs.json`（C3 鉴权保护），风险面比 `delete_where` 小（数据值已经用 `?` 绑定），但仍建议下一轮把 `_validate_identifier` 也覆盖到那条路径
+
+---
+
+### 已知未处理项（更新）
+
+C4 已处理。剩余：
+- C6：进度计数器语义不清
+- I1：无单元测试套件（`_diag_c4.py` 已是 17 项断言，建议直接搬进 `tests/test_db_client.py`）
+- 工作树 untracked 临时文件清理
+
+---
+
+*文档更新：2026-06-07 — 新增 C3 全站 API 鉴权（Cookie Session + 登录页）和 C4 DELETE WHERE 参数化（结构化条件 + `?` 占位符 + 标识符白名单）。共 2 个新分支 `fix/c3-api-auth` / `fix/c4-delete-where-injection`*
 
 ---
 

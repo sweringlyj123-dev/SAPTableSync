@@ -29,6 +29,27 @@
 - **验证**：5 条 curl 全部通过（公开路径 200/307、未鉴权 401、错密码 401、正确密码 200、跨源 POST 403、同源 POST 422、登出后 401）。
 - **影响**：上线前必须先在 `.env` 配置 admin 凭证，否则服务直接拒绝启动。
 
+#### 5. REPLACE 模式 DELETE WHERE SQL 注入（C4）
+- **分支**：`fix/c4-delete-where-injection`
+- **问题**：`db_client.delete_and_insert()` 接收 `delete_where: str`，由 `main.py` 把 SAP 数据值用 f-string 拼成 `WHERE [BUKRS] IN ('1000','2000')`，再 f-string 一次拼成完整 `DELETE FROM ...`。值里有 `'` 就破；SAP 端被污染时可直接注入 DDL/DML。另外 DELETE 失败只 `logger.warning` 然后继续走 INSERT，会让表处于"旧数据 + 新数据"的污染状态。
+- **方案**：把 `delete_where: str` 改成结构化 `delete_conditions: List[{field, op, values}]`，由 `db_client._build_where_clause()` 校验标识符 + 算子白名单，构造 `?` 占位符 SQL。
+- **改动**：
+  - `db_client.py`：
+    - 新增 `_SQL_IDENT_RE`（标准 SQL 标识符）和 `_ALLOWED_OPS = {=, <>, !=, <, <=, >, >=, IN, NOT IN}` 白名单
+    - 新增 `_validate_identifier(name, kind)` 和 `_build_where_clause(conditions)` 模块级函数
+    - `delete_and_insert` 签名：`delete_where: str` → `delete_conditions: Optional[List[Dict]]`
+    - DELETE 失败时**改为回滚 + `success: False` 上抛**，不再静默吞
+    - `table_name` 和 `all_fields` 同样过 `_validate_identifier`（深度防御）
+  - `main.py`：把字符串拼接循环改为构造 `delete_conditions` 字典列表，传给 `db.delete_and_insert`
+- **验证**：`_diag_c4.py` 17 项断言全过：
+  - 正常 IN / 范围 → `?` 占位符 ✓
+  - 注入值 `"1' OR '1'='1'; DROP TABLE x; --"` → 整串作为参数传入，SQL 字符串里找不到 `DROP TABLE` ✓
+  - 注入字段名 `BUKRS]; DROP TABLE x; --` → 校验阶段 ValueError，cursor 完全没收到 ✓
+  - 操作符白名单外（UNION） → 拒绝 ✓
+  - 非法 conditions → `delete_and_insert` 返回 `success: False`，不再继续 INSERT ✓
+- **兼容性**：唯一变严格的是 DELETE 失败时 fail-fast（与 C5 行为一致）
+- **影响面**：仅 `delete_and_insert` + 唯一调用方 `main.py` REPLACE 模式分支
+
 ---
 
 ## [Unreleased] — 2026-06-05

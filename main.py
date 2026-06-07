@@ -907,23 +907,29 @@ def _run_upload_task(
         total = result["total"]
         _update(40, f"SAP read complete: {total} rows", total=total)
 
-        # Build DELETE WHERE from SAP WHERE fields + actual data values
+        # Build DELETE WHERE conditions from SAP WHERE fields + actual data values.
+        # C4: values are no longer f-string'd into SQL. We build a structured
+        # list that db_client.delete_and_insert() converts to ?-parameterized
+        # statements, with field-name + operator validation at the boundary.
         import re as _re2
         where_text = " ".join(o.get("TEXT", "") for o in options)
         SQL_KW = {"AND", "OR", "NOT", "WHERE", "LIKE", "IN", "BETWEEN", "IS", "NULL", "AS"}
         raw_matches = _re2.findall(r'\b([A-Z][A-Z0-9_]{1,9})\b', where_text)
         where_field_names = list(dict.fromkeys(m for m in raw_matches if m not in SQL_KW))
-        delete_parts = []
+        delete_conditions: List[Dict[str, Any]] = []
         for wf in where_field_names:
             distinct_vals = list(dict.fromkeys(row.get(wf) for row in result["data"] if row.get(wf) is not None))
             if not distinct_vals:
                 continue
             if len(distinct_vals) <= 10:
-                quoted = ", ".join(f"'{v}'" for v in distinct_vals)
-                delete_parts.append(f"[{wf}] IN ({quoted})")
+                delete_conditions.append({"field": wf, "op": "IN", "values": distinct_vals})
             else:
-                delete_parts.append(f"[{wf}] >= '{min(distinct_vals)}' AND [{wf}] <= '{max(distinct_vals)}'")
-        delete_where = " AND ".join(delete_parts) if delete_parts else "1=1"
+                # Fall back to a min/max range. Note: this is lex/min comparison
+                # in SQL Server, which matches the pre-C4 behavior. For string
+                # fields, "min" picks the alphabetically smallest value, which
+                # is the same as a range-bounded deletion.
+                delete_conditions.append({"field": wf, "op": ">=", "values": [min(distinct_vals)]})
+                delete_conditions.append({"field": wf, "op": "<=", "values": [max(distinct_vals)]})
 
         # Connect to database
         _update(45, "Connecting to SQL Server...")
@@ -981,7 +987,7 @@ def _run_upload_task(
             _update(55, "Writing to DB (replace mode)...")
             write_result = db.delete_and_insert(
                 config["target_table"], all_fields, result["data"],
-                delete_where=delete_where, batch_size=batch_size,
+                delete_conditions=delete_conditions, batch_size=batch_size,
             )
         else:
             _update(55, "Writing to DB (merge mode)...")

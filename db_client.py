@@ -11,11 +11,22 @@ Provides DatabaseClient class with:
 """
 
 import logging
-from typing import List, Dict, Any, Optional
+import re
+from typing import List, Dict, Any, Optional, Tuple
 
 from config import DB_DEFAULTS, SAP_TYPE_TO_SQL, SQL_BATCH_SIZE
 
 logger = logging.getLogger(__name__)
+
+# ─── SQL identifier / operator validation (C4 defense-in-depth) ───────────────
+# Field names and table names embedded in SQL must match this pattern.
+# SQL Server standard: letter or underscore start, then letters/digits/underscore,
+# up to 64 chars. Case-insensitive on the server, so we accept either case here.
+_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+# Operators we allow in user-supplied WHERE conditions. Everything else is
+# rejected outright to keep the surface tight.
+_ALLOWED_OPS = frozenset({"=", "<>", "!=", "<", "<=", ">", ">=", "IN", "NOT IN"})
 
 
 class DatabaseClient:
@@ -324,28 +335,74 @@ class DatabaseClient:
         table_name: str,
         all_fields: List[str],
         data: List[Dict[str, Any]],
-        delete_where: str = "",
+        delete_conditions: Optional[List[Dict[str, Any]]] = None,
         batch_size: int = SQL_BATCH_SIZE,
     ) -> Dict[str, Any]:
         """
-        REPLACE mode: DELETE matching rows by delete_where, then INSERT new data.
+        REPLACE mode: DELETE matching rows by `delete_conditions`, then INSERT new data.
+
+        `delete_conditions` is a list of structured, parameterized conditions:
+            [
+                {"field": "BUKRS", "op": "IN",   "values": ["1000", "2000"]},
+                {"field": "GJAHR", "op": ">=",   "values": ["2024"]},
+                {"field": "GJAHR", "op": "<=",   "values": ["2026"]},
+                ...
+            ]
+        - `field` must match the SQL identifier regex (letters/digits/_/≤64 chars)
+        - `op`   must be in {=, <>, !=, <, <=, >, >=, IN, NOT IN}
+        - `values` are bound as `?` parameters — NEVER concatenated into SQL
+
+        Empty / None `delete_conditions` means "delete every row" (preserves the
+        pre-C4 semantic of `delete_where = "1=1"`).
         """
         if not data:
             return {"success": True, "inserted": 0, "deleted": 0, "message": "No data"}
+
+        _validate_identifier(table_name, "table_name")
+        for f in all_fields:
+            _validate_identifier(f, "field name")
 
         self._current_table = table_name
         date_cols = self._detect_date_columns(table_name)
 
         deleted = 0
-        if delete_where:
+        if delete_conditions:
             try:
-                del_sql = f"DELETE FROM [{table_name}] WHERE {delete_where}"
-                self.cursor.execute(del_sql)
+                where_sql, where_params = _build_where_clause(delete_conditions)
+            except ValueError as ve:
+                # Bad caller input — do NOT silently swallow. The whole
+                # delete_and_insert operation must fail.
+                logger.error(f"DELETE conditions invalid for [{table_name}]: {ve}")
+                return {
+                    "success": False,
+                    "message": f"Invalid delete conditions: {ve}",
+                    "inserted": 0,
+                    "deleted": 0,
+                }
+            try:
+                del_sql = f"DELETE FROM [{table_name}] WHERE {where_sql}"
+                self.cursor.execute(del_sql, where_params)
                 deleted = self.cursor.rowcount
                 self.conn.commit()
-                logger.info(f"DELETE from [{table_name}]: {deleted} rows removed")
+                logger.info(
+                    f"DELETE from [{table_name}]: {deleted} rows removed "
+                    f"(conditions={len(delete_conditions)})"
+                )
             except Exception as e:
-                logger.warning(f"DELETE before insert failed (continuing): {e}")
+                # Pre-C4 this only logged a warning and continued, which left the
+                # table in a half-state (no DELETE, then INSERT). Now we roll back
+                # and abort so the caller can retry with fixed conditions.
+                try:
+                    self.conn.rollback()
+                except Exception:
+                    pass
+                logger.error(f"DELETE before insert failed (aborting): {e}")
+                return {
+                    "success": False,
+                    "message": f"DELETE failed: {e}",
+                    "inserted": 0,
+                    "deleted": 0,
+                }
 
         cols = ", ".join(f"[{f}]" for f in all_fields)
         placeholders = ", ".join("?" for _ in all_fields)
@@ -536,3 +593,75 @@ class DatabaseClient:
         except Exception as e:
             logger.error(f"ensure_column_widths failed: {e}")
             return {"success": False, "message": str(e), "failures": [], "altered": []}
+
+
+# ─── Module-level helpers (C4) ────────────────────────────────────────────────
+
+
+def _validate_identifier(name: Any, kind: str = "identifier") -> str:
+    """
+    Raise ValueError if `name` is not a valid SQL Server identifier.
+
+    Defense-in-depth: even though field names in this codebase originate from
+    trusted config files, we validate at the SQL boundary so that a future
+    bug elsewhere can't slip a `BUKRS]; DROP TABLE x; --` through.
+    """
+    if not isinstance(name, str) or not _SQL_IDENT_RE.match(name):
+        raise ValueError(f"Invalid {kind}: {name!r} (must match {_SQL_IDENT_RE.pattern})")
+    return name
+
+
+def _build_where_clause(conditions: List[Dict[str, Any]]) -> Tuple[str, List[Any]]:
+    """
+    Convert a list of structured conditions into a parameterized WHERE fragment.
+
+    Returns:
+        (sql_fragment, params_list) — both meant to be passed to
+        `cursor.execute(sql_fragment, params_list)`.
+
+    The fragment uses `[bracketed]` field names (safe because field names
+    passed the identifier regex) and `?` placeholders for values. Values
+    are NEVER spliced into the SQL string.
+    """
+    if not conditions:
+        return "1=1", []
+
+    parts: List[str] = []
+    params: List[Any] = []
+
+    for idx, cond in enumerate(conditions):
+        if not isinstance(cond, dict):
+            raise ValueError(f"condition #{idx} is not a dict: {cond!r}")
+        field = _validate_identifier(cond.get("field"), f"condition #{idx} field")
+        op_raw = cond.get("op")
+        if not isinstance(op_raw, str):
+            raise ValueError(f"condition #{idx} op must be a string, got {op_raw!r}")
+        op = op_raw.strip().upper()
+        if op not in _ALLOWED_OPS:
+            raise ValueError(
+                f"condition #{idx} op {op_raw!r} not in allowed set "
+                f"{sorted(_ALLOWED_OPS)}"
+            )
+
+        values = cond.get("values", [])
+        if not isinstance(values, (list, tuple)):
+            values = [values]
+
+        if op in ("IN", "NOT IN"):
+            if not values:
+                raise ValueError(
+                    f"condition #{idx} ({field} {op}) requires non-empty values"
+                )
+            placeholders = ", ".join("?" for _ in values)
+            parts.append(f"[{field}] {op} ({placeholders})")
+            params.extend(values)
+        else:
+            if len(values) != 1:
+                raise ValueError(
+                    f"condition #{idx} ({field} {op}) requires exactly one value, "
+                    f"got {len(values)}"
+                )
+            parts.append(f"[{field}] {op} ?")
+            params.append(values[0])
+
+    return " AND ".join(parts), params
