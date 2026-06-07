@@ -857,8 +857,13 @@ def _run_upload_task(
             "status": "running",
             "progress": 0,
             "phase": "Initializing...",
-            "total_inserted": 0,
-            "total_updated": 0,
+            # C6 — honest counter schema. See db_client.merge_upsert /
+            # delete_and_insert docstrings for the field semantics.
+            "mode": None,                 # "merge" | "replace" — set on completion
+            "total_processed": 0,          # rows the write op touched (canonical)
+            "total_inserted": 0,          # real inserts (replace mode only)
+            "total_deleted": 0,           # real deletes (replace mode only)
+            "total_updated": 0,           # DEPRECATED — kept 0; see PROJECT.md C6
             "result": None,
             "error": None,
         }
@@ -1003,14 +1008,26 @@ def _run_upload_task(
                     error=write_result.get("message", "Unknown error"))
             return
 
-        inserted = write_result.get("inserted", 0)
-        _update(100, f"Sync complete: {inserted} rows", status="completed",
-                total_inserted=inserted, total_updated=write_result.get("updated", 0),
-                result={"success": True, "message": f"同步完成，{inserted} 行"})
+        # C6 — read the new honest counter fields from db_client.
+        mode = write_result.get("mode", sync_mode)
+        processed = write_result.get("processed", 0)
+        inserted = write_result.get("inserted", 0)   # 0 in merge mode (honest)
+        deleted = write_result.get("deleted", 0)     # 0 in merge mode
+        if mode == "replace":
+            msg = f"替换完成：删除 {deleted} 条，插入 {inserted} 条"
+        else:
+            msg = f"同步完成：merge 处理 {processed} 条（插入+更新合计）"
+        _update(100, f"Sync complete: {processed} rows", status="completed",
+                mode=mode,
+                total_processed=processed,
+                total_inserted=inserted,
+                total_deleted=deleted,
+                # total_updated intentionally NOT updated — deprecated, always 0
+                result={"success": True, "message": msg})
 
-        # Log to sync history
+        # Log to sync history (use processed for the "records" column)
         _log_sync(config["id"], client.get("name", ""), config["target_table"],
-                  inserted, "success", "")
+                  processed, "success", "")
 
     except Exception as e:
         logger.error(f"[Upload] Task {task_id} error: {e}")
@@ -1404,7 +1421,7 @@ def run_scheduled_sync_task(task_id: str) -> None:
             "run_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "success": t.get("status") == "completed",
             "message": t.get("phase", ""),
-            "records": t.get("total_inserted", 0),
+            "records": t.get("total_processed", t.get("total_inserted", 0)),
         }
         log_file = SCHEDULED_TASK_LOGS_DIR / f"{task_id}.json"
         existing = load_json(log_file, [])
@@ -1864,7 +1881,15 @@ def _run_rfc_upload_task(
             _update(70, "Writing to database...")
             batch_size = SQL_BATCH_SIZE
             if sync_mode == "replace":
-                write_result = db.delete_and_insert(target_table, all_fields, all_rows, "", batch_size=batch_size)
+                # C4-regression-fix: the old `delete_where=""` (positional 4th arg)
+                # silently disabled the DELETE. After C4 the param is
+                # `delete_conditions: Optional[List[Dict]]` — pass None to keep
+                # the old "INSERT only, no clear" behavior for the RFC path.
+                # (RFC upload has no SAP WHERE template to derive conditions from.)
+                write_result = db.delete_and_insert(
+                    target_table, all_fields, all_rows,
+                    delete_conditions=None, batch_size=batch_size,
+                )
             else:
                 write_result = db.merge_upsert(target_table, key_fields if key_fields else [], all_fields, all_rows, batch_size=batch_size)
 
@@ -1873,9 +1898,20 @@ def _run_rfc_upload_task(
                 _update(0, "Write failed", status="error", error=write_result.get("message", "Unknown error"))
                 return
 
+            mode = write_result.get("mode", sync_mode)
+            processed = write_result.get("processed", 0)
             inserted = write_result.get("inserted", 0)
-            _update(100, f"Upload complete: {inserted} rows", status="completed", total_inserted=inserted,
-                    result={"success": True, "message": f"上传完成，{inserted} 行"})
+            deleted = write_result.get("deleted", 0)
+            if mode == "replace":
+                msg = f"替换完成：删除 {deleted} 条，插入 {inserted} 条"
+            else:
+                msg = f"上传完成：merge 处理 {processed} 条"
+            _update(100, f"Upload complete: {processed} rows", status="completed",
+                    mode=mode,
+                    total_processed=processed,
+                    total_inserted=inserted,
+                    total_deleted=deleted,
+                    result={"success": True, "message": msg})
             _log_rfc_call(rfc_name, client_id, "", {table_name: total}, "success", "")
             # Clean up cache file
             if data_token:
@@ -2114,8 +2150,10 @@ def _run_rfc_upload_task(
         batch_size = SQL_BATCH_SIZE
 
         if sync_mode == "replace":
+            # C4-regression-fix: see comment at the first RFC call site.
             write_result = db.delete_and_insert(
-                target_table, all_fields, all_rows, "", batch_size=batch_size,
+                target_table, all_fields, all_rows,
+                delete_conditions=None, batch_size=batch_size,
             )
         else:
             write_result = db.merge_upsert(
@@ -2133,10 +2171,21 @@ def _run_rfc_upload_task(
                     error=write_result.get("message", "Unknown error"))
             return
 
+        mode = write_result.get("mode", sync_mode)
+        processed = write_result.get("processed", 0)
         inserted = write_result.get("inserted", 0)
-        _update(100, f"Upload complete: {inserted} rows",
-                status="completed", total_inserted=inserted,
-                result={"success": True, "message": f"上传完成，{inserted} 行"})
+        deleted = write_result.get("deleted", 0)
+        if mode == "replace":
+            msg = f"替换完成：删除 {deleted} 条，插入 {inserted} 条"
+        else:
+            msg = f"上传完成：merge 处理 {processed} 条"
+        _update(100, f"Upload complete: {processed} rows",
+                status="completed",
+                mode=mode,
+                total_processed=processed,
+                total_inserted=inserted,
+                total_deleted=deleted,
+                result={"success": True, "message": msg})
 
         _log_rfc_call(rfc_name, client_id, client.get("name", ""),
                       {table_name: total}, "success", "")
@@ -2605,7 +2654,11 @@ def _execute_rfc_task(rfc_config_id: str, output_mode: str, target_table_overrid
         key_fields = config.get("key_fields", [])
         sync_mode = config.get("sync_mode", "merge")
         if sync_mode == "replace":
-            write_result = db.delete_and_insert(target_table, all_fields, all_rows, "", SQL_BATCH_SIZE)
+            # C4-regression-fix: see comment at the other RFC call site.
+            write_result = db.delete_and_insert(
+                target_table, all_fields, all_rows,
+                delete_conditions=None, batch_size=SQL_BATCH_SIZE,
+            )
         else:
             write_result = db.merge_upsert(target_table, key_fields if key_fields else [], all_fields, all_rows, SQL_BATCH_SIZE)
         db.close()
@@ -2613,8 +2666,14 @@ def _execute_rfc_task(rfc_config_id: str, output_mode: str, target_table_overrid
         if not write_result.get("success"):
             return {"success": False, "message": f"写入失败: {write_result.get('message', '')}"}
 
-        inserted = write_result.get("inserted", 0)
-        return {"success": True, "records": inserted, "file": None, "message": f"上传完成，{inserted} 行"}
+        # C6 — use the new "processed" field, fall back to "inserted" for safety.
+        records = write_result.get("processed", write_result.get("inserted", 0))
+        mode = write_result.get("mode", sync_mode)
+        if mode == "replace":
+            msg = f"替换完成：删除 {write_result.get('deleted', 0)} 条，插入 {write_result.get('inserted', 0)} 条"
+        else:
+            msg = f"上传完成：merge 处理 {records} 条"
+        return {"success": True, "records": records, "file": None, "message": msg}
 
 
 # ── Scheduled Tasks API ──────────────────────────────────────────────────────

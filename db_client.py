@@ -143,44 +143,63 @@ class DatabaseClient:
         MERGE INTO target table using key_fields as the ON condition.
         Non-key fields are updated on match; all fields inserted when no match.
 
-        Returns {"success": True, "inserted": N, "updated": M, "message": "..."}
+        Returns a C6-honest counter dict — see "Counter semantics" below.
+
+        Counter semantics (C6):
+        ----------------------
+        A SQL Server MERGE statement affects a row whether it INSERTs or UPDATEs,
+        and the per-row branch is not surfaced by pyodbc's rowcount. Counting
+        "inserted" and "updated" separately would require OUTPUT $action INTO a
+        temp table (extra round trips) or pre-screening keys in Python (extra
+        network). We avoid that complexity and just report:
+            - "mode"     : "merge"        — always
+            - "processed": N              — rows the MERGE attempted to write
+            - "inserted" : 0              — see note (we don't compute this in merge mode)
+            - "deleted"  : 0              — not applicable in merge mode
+            - "updated"  : 0              — REMOVED in C6 (was always a lie anyway)
+        The frontend should display "processed" for the row count, and label
+        the operation as "merge" so users know inserts-vs-updates are merged.
         """
         if not data:
-            return {"success": True, "inserted": 0, "updated": 0, "message": "No data"}
+            return {
+                "success": True, "mode": "merge",
+                "processed": 0, "inserted": 0, "deleted": 0,
+                "message": "No data",
+            }
 
         self._current_table = table_name
         non_key_fields = [f for f in all_fields if f not in key_fields]
         sql = self._build_merge_sql(table_name, key_fields, all_fields, non_key_fields)
 
-        total_inserted = 0
-        total_updated = 0
+        total_processed = 0
 
         for batch_start in range(0, len(data), batch_size):
             batch = data[batch_start:batch_start + batch_size]
             try:
                 self._execute_merge_batch(sql, all_fields, batch, table=table_name)
-                total_inserted += len(batch)
+                total_processed += len(batch)
             except Exception as e:
                 self.conn.rollback()
                 logger.error(f"MERGE batch failed at offset {batch_start}: {e}")
                 return {
-                    "success": False,
+                    "success": False, "mode": "merge",
                     "message": str(e),
-                    "inserted": total_inserted,
-                    "updated": total_updated,
+                    "processed": total_processed,
+                    "inserted": 0, "deleted": 0,
                 }
 
         try:
             self.conn.commit()
         except Exception as e:
             logger.error(f"MERGE commit failed: {e}")
-            return {"success": False, "message": str(e)}
+            return {"success": False, "mode": "merge", "message": str(e)}
 
         return {
-            "success": True,
-            "inserted": total_inserted,
-            "updated": total_updated,
-            "message": f"写入 {total_inserted} 行",
+            "success": True, "mode": "merge",
+            "processed": total_processed,
+            "inserted": 0,        # C6: honest — we don't track per-row branch
+            "deleted": 0,
+            "message": f"merge 完成，处理 {total_processed} 行（插入+更新合计）",
         }
 
     def _build_merge_sql(
@@ -354,9 +373,23 @@ class DatabaseClient:
 
         Empty / None `delete_conditions` means "delete every row" (preserves the
         pre-C4 semantic of `delete_where = "1=1"`).
+
+        Counter semantics (C6):
+        ----------------------
+        In REPLACE mode the row counts are unambiguous (DELETE is real, INSERTs
+        are real), so we report:
+            - "mode"     : "replace"     — always
+            - "processed": N              — == inserted (alias for symmetry with merge)
+            - "inserted" : N              — actual rows inserted
+            - "deleted"  : M              — actual rows deleted
+            - "updated"  : not present    — never applicable
         """
         if not data:
-            return {"success": True, "inserted": 0, "deleted": 0, "message": "No data"}
+            return {
+                "success": True, "mode": "replace",
+                "processed": 0, "inserted": 0, "deleted": 0,
+                "message": "No data",
+            }
 
         _validate_identifier(table_name, "table_name")
         for f in all_fields:
@@ -374,10 +407,9 @@ class DatabaseClient:
                 # delete_and_insert operation must fail.
                 logger.error(f"DELETE conditions invalid for [{table_name}]: {ve}")
                 return {
-                    "success": False,
+                    "success": False, "mode": "replace",
                     "message": f"Invalid delete conditions: {ve}",
-                    "inserted": 0,
-                    "deleted": 0,
+                    "processed": 0, "inserted": 0, "deleted": 0,
                 }
             try:
                 del_sql = f"DELETE FROM [{table_name}] WHERE {where_sql}"
@@ -398,10 +430,9 @@ class DatabaseClient:
                     pass
                 logger.error(f"DELETE before insert failed (aborting): {e}")
                 return {
-                    "success": False,
+                    "success": False, "mode": "replace",
                     "message": f"DELETE failed: {e}",
-                    "inserted": 0,
-                    "deleted": 0,
+                    "processed": 0, "inserted": 0, "deleted": 0,
                 }
 
         cols = ", ".join(f"[{f}]" for f in all_fields)
@@ -428,14 +459,14 @@ class DatabaseClient:
                 self.conn.rollback()
                 logger.error(f"INSERT batch failed at offset {batch_start}: {e}")
                 return {
-                    "success": False,
+                    "success": False, "mode": "replace",
                     "message": str(e),
-                    "inserted": inserted,
-                    "deleted": deleted,
+                    "processed": inserted, "inserted": inserted, "deleted": deleted,
                 }
 
         return {
-            "success": True,
+            "success": True, "mode": "replace",
+            "processed": inserted,
             "inserted": inserted,
             "deleted": deleted,
             "message": f"删除 {deleted}，插入 {inserted} 行",

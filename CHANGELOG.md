@@ -9,6 +9,26 @@
 
 ### Fixed
 
+#### 6. 进度计数器语义不清（C6）
+- **分支**：`fix/c6-counter-semantics`
+- **问题**：`merge_upsert` 把 batch 长度直接当 `total_inserted` 返回 —— SQL Server `MERGE INTO` 一条语句同时处理 INSERT 和 UPDATE，`@@ROWCOUNT` 不会区分，pyodbc 也读不到。前端在 merge 模式下 100% 全是 UPDATE 时也显示"已插入 100 条"，对账完全对不上。
+- **方案**：定义"诚实的计数器 schema"，不引入 `OUTPUT $action INTO` 的性能开销：
+  - 返回值加 `mode`（`"merge"` / `"replace"`），明确操作类型
+  - 返回值加 `processed`（canonical "本次写入处理的行数"）
+  - 删掉撒谎的 `updated` 字段
+  - `merge` 模式下 `inserted: 0` / `deleted: 0`（坦诚说不知道）
+  - `replace` 模式下 `inserted` / `deleted` 真实准确
+- **改动**：
+  - `db_client.merge_upsert` / `delete_and_insert`：返回字段重构（空数据 / 失败 / happy path 三条路径全部统一加 `mode`）
+  - `main.py` `upload_tasks` 初始化字典：加 `mode` / `total_processed` / `total_inserted` / `total_deleted`
+  - `main.py` 3 个完成回调（主上传 + 2 个 RFC 上传）：用新字段 + 模式感知消息
+  - `main.py` `/api/rfc/upload` 响应补齐 4 字段
+  - `main.py` 定时任务 records 列：改读 `total_processed`，fallback `total_inserted`
+  - **`main.py` 2 处 `delete_and_insert` 调用：`()""` → `delete_conditions=None`（C4-regression fixup，C4 把 str 改成 Optional[List[Dict]] 时这两处漏改了，"falsy str" 被当 None → DELETE 静默跳过）**
+  - `static/app.js` `pollProgress` / `showDone` / `pollRfcProgress`：显示 `t.total_processed`，按 `t.mode` 切完成文案（"替换完成：删除 M 条，插入 N 条" vs "merge 处理 N 条（插入+更新合计）"）
+- **验证**：`_diag_c6.py` 60 项断言全过（3 路径 merge_upsert + 4 路径 delete_and_insert + 5 静态检查）。`_diag_c4.py` 17 项重跑仍全过。
+- **影响**：前端文案变化（更准确），API 响应字段加减（删 `updated`，加 `mode` / `processed`），如外部脚本读 `updated` 会拿不到（行为上等同 undefined）。
+
 #### 4. 全站 API 鉴权（C3）
 - **分支**：`fix/c3-api-auth`
 - **问题**：`main.py` 中 ~50 个 `/api/*` 端点无任何身份认证，LAN 任何人都能直接 `GET /api/clients` 读 SAP 凭证、`POST /api/sync/upload` 写 SQL Server、`POST /api/rfc/configs/{id}/execute` 读 SAP 表。

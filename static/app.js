@@ -233,7 +233,9 @@
             bar.style.width = t.progress + '%';
             bar.textContent = t.progress + '%';
             document.getElementById('progress-phase').textContent = t.phase || '';
-            document.getElementById('progress-inserted').textContent = t.total_inserted || 0;
+            // C6 — show "processed" (canonical), fall back to legacy total_inserted
+            var processed = t.total_processed != null ? t.total_processed : (t.total_inserted || 0);
+            document.getElementById('progress-inserted').textContent = processed;
             if (t.status === 'running') { window._pollTimer = setTimeout(pollProgress, 2000); }
             else if (t.status === 'completed') { showDone(t); }
             else if (t.status === 'error') { showError(t.error || 'Unknown error'); }
@@ -247,7 +249,19 @@
         document.getElementById('progress-phase').textContent = 'Complete!';
         var m = document.getElementById('progress-final-msg');
         m.style.display = 'block'; m.style.background = '#E8F5E9'; m.style.color = '#2E7D32';
-        m.textContent = '同步完成，' + (t.total_inserted || 0) + ' 条记录';
+        // C6 — mode-aware final message. The backend sets t.result.message
+        // with a mode-specific string; prefer it. Fall back to a manual one.
+        var mode = t.mode || 'merge';
+        var processed = t.total_processed != null ? t.total_processed : (t.total_inserted || 0);
+        var msg;
+        if (t.result && t.result.message) {
+            msg = t.result.message;
+        } else if (mode === 'replace') {
+            msg = '替换完成：删除 ' + (t.total_deleted || 0) + ' 条，插入 ' + (t.total_inserted || 0) + ' 条';
+        } else {
+            msg = '同步完成：处理 ' + processed + ' 条记录（merge 模式，插入+更新合计）';
+        }
+        m.textContent = msg;
         document.getElementById('progress-close-btn').style.display = 'inline-block';
         document.getElementById('progress-close-btn').textContent = '关闭';
         document.getElementById('progress-cancel-btn').style.display = 'none';
@@ -2275,9 +2289,21 @@
             document.getElementById('progress-phase').textContent = t.phase || '';
             document.getElementById('progress-bar').style.width = t.progress + '%';
             document.getElementById('progress-bar').textContent = t.progress + '%';
-            document.getElementById('progress-inserted').textContent = t.total_inserted || 0;
+            // C6 — show "processed" (canonical), fall back to legacy total_inserted
+            var processed = t.total_processed != null ? t.total_processed : (t.total_inserted || 0);
+            document.getElementById('progress-inserted').textContent = processed;
             if (t.status === 'completed') {
-                document.getElementById('progress-final-msg').textContent = t.result ? t.result.message : '完成';
+                // C6 — prefer server's mode-aware message; fall back to client-side template
+                var mode = t.mode || 'merge';
+                var msg;
+                if (t.result && t.result.message) {
+                    msg = t.result.message;
+                } else if (mode === 'replace') {
+                    msg = '替换完成：删除 ' + (t.total_deleted || 0) + ' 条，插入 ' + (t.total_inserted || 0) + ' 条';
+                } else {
+                    msg = '同步完成：处理 ' + processed + ' 条记录（merge 模式，插入+更新合计）';
+                }
+                document.getElementById('progress-final-msg').textContent = msg;
                 document.getElementById('progress-final-msg').style.display = '';
                 document.getElementById('progress-cancel-btn').style.display = 'none';
                 document.getElementById('progress-close-btn').style.display = 'inline-block';

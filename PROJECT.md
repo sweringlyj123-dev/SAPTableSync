@@ -2278,12 +2278,12 @@ main                                    (7507624 - 初始提交，未合入修�
 ### 已知未处理项
 
 来自 `obra/superpowers` 评审的 Critical / Important 级别问题，**截至 2026-06-05 仍未处理**：
-- C6：进度计数器语义不清（`total_inserted` 等）
 - I1：无单元测试套件（本轮每修一个 bug 写了**一次性验证脚本**就删了，应沉淀成 `tests/`）
 - 工作树里有大量 untracked 临时文件（`_debug.js` / `_patch.py` / `_extract_ids.py` / `server.log` / `static/__app_check.js` / `static/__vfy.html` 等），应清理或加 `.gitignore`
 
 > C3（API 鉴权）已于 2026-06-07 在 [全站 API 鉴权（C3）](#2026-06-07-全站-api-鉴权c3) 处理。
 > C4（SQL 注入）已于 2026-06-07 在 [DELETE WHERE 参数化（C4）](#2026-06-07-delete-where-参数化c4) 处理。
+> C6（计数器语义）已于 2026-06-07 在 [进度计数器语义修复（C6）](#2026-06-07-进度计数器语义修复c6) 处理。
 
 ---
 
@@ -2639,14 +2639,116 @@ mock cursor 跑 17 项断言，全部通过：
 
 ### 已知未处理项（更新）
 
-C4 已处理。剩余：
-- C6：进度计数器语义不清
+C4 + C4-regression-fixup 已处理。剩余：
 - I1：无单元测试套件（`_diag_c4.py` 已是 17 项断言，建议直接搬进 `tests/test_db_client.py`）
 - 工作树 untracked 临时文件清理
 
 ---
 
-*文档更新：2026-06-07 — 新增 C3 全站 API 鉴权（Cookie Session + 登录页）和 C4 DELETE WHERE 参数化（结构化条件 + `?` 占位符 + 标识符白名单）。共 2 个新分支 `fix/c3-api-auth` / `fix/c4-delete-where-injection`*
+## 2026-06-07 进度计数器语义修复（C6）
+
+解决之前 Critical 列表里 "进度计数器语义不清" 这条 —— 之前 merge 模式下 `total_inserted` 字段名是**误导**：SQL Server 的 `MERGE INTO` 一条语句同时处理 INSERT 和 UPDATE，`@@ROWCOUNT` 不区分两条分支，pyodbc 也读不到。于是旧代码老实点不出来就硬把 `len(batch)` 赋给 `total_inserted`，前端以为"全插入了"，对账时 SAP 行数和 SQL 行数对不上却找不到原因。
+
+| 分支 | 范围 |
+|------|------|
+| `fix/c6-counter-semantics` | 重构计数器 schema + 修复 C4 regression |
+
+---
+
+### 症状（修复前）
+
+观察下面 3 个场景里 `total_inserted` 的"撒谎"程度：
+
+1. **merge 模式**：传 100 行全是更新（旧 key 已存在），前端进度条跳到 100，显示"已插入 100 条"。**实际 0 条 INSERT，100 条 UPDATE**。
+2. **merge 模式混合**：50 行全新 + 50 行全是更新，前端"已插入 100 条"。**实际 50 条 INSERT + 50 条 UPDATE**。
+3. **replace 模式**：传 80 行新数据 + DELETE 掉 120 条，前端"已插入 80 条"。**这条没问题**，但前端无法区分"我是 merge 还是 replace"。
+
+---
+
+### 根因
+
+- SQL Server `MERGE INTO` 的 `rowcount` 返回 INSERT + UPDATE 之和，且没有简单方式在 `pyodbc` 里区分（需要 `OUTPUT $action INTO @tmp` + 临时表 + 多一轮 round trip）。
+- 旧 `db_client.merge_upsert` 直接 `total_inserted = len(batch)`，字段名谎话但数字凑巧对得上 batch 大小。
+- 旧 `db_client.delete_and_insert` 字段名准确但**没** `mode` 字段，调用方和前端分不清场景。
+- 旧 `upload_tasks` 状态字典没有 `mode`，前端只能靠 URL 路径（`/sync/upload` vs `/rfc/upload`）猜模式。
+
+---
+
+### 方案
+
+定义**诚实的计数器 schema**（不引入 `OUTPUT $action` 的性能成本）：
+
+| 字段 | merge 模式 | replace 模式 | 含义 |
+|------|-----------|------------|------|
+| `mode` | `"merge"` | `"replace"` | 决定一切显示策略 |
+| `processed` | N（== batch 之和） | N（== inserted） | "本次写入操作处理的行数"（canonical） |
+| `inserted` | 0 | N | 真实 INSERT 行数（replace 模式可准确给出） |
+| `deleted` | 0 | M | 真实 DELETE 行数 |
+| ~~`updated`~~ | **已删除** | **已删除** | 旧字段总是撒谎，不再返回 |
+
+**前端显示策略**：
+- merge 模式进度条数字 = `total_processed`，完成提示 = "merge 完成：处理 N 条（插入+更新合计）"
+- replace 模式进度条数字 = `total_processed`，完成提示 = "替换完成：删除 M 条，插入 N 条"
+
+**额外修复（C4-regression）**：C4 把 `delete_and_insert` 的 `delete_where: str` 改成 `delete_conditions: Optional[List[Dict]]` 时，**两个 RFC 上传调用方**还按位置参数传了 `""`（falsy 字符串）。`if delete_conditions:` 把它当 None 处理 → DELETE 被静默跳过 → 旧"INSERT-only"行为悄悄复活。本次 C6 顺路把 `""` 改为显式 `delete_conditions=None`，并加注释说明意图。
+
+---
+
+### 改动文件
+
+| 文件 | 改动 |
+|------|------|
+| `db_client.py` `merge_upsert` | 返回新增 `mode="merge"` / `processed`；删除 `updated` 字段 |
+| `db_client.py` `delete_and_insert` | 返回新增 `mode="replace"` / `processed`；空数据 / 失败路径统一加 `mode` |
+| `main.py` `upload_tasks` 初始化 | 加 `mode` / `total_processed` / `total_inserted` / `total_deleted`（4 字段 0） |
+| `main.py` 主上传完成回调 | 用新字段 + 模式感知消息（merge vs replace 两套模板） |
+| `main.py` 2 处 RFC 上传完成回调 | 同上 |
+| `main.py` `/api/rfc/upload` 响应 | 补 `mode` / `total_processed` / `total_inserted` / `total_deleted` |
+| `main.py` 定时任务 records 字段 | 改读 `total_processed`，fallback `total_inserted` |
+| `main.py` × 2 `delete_and_insert` 调用 | `""` → `delete_conditions=None`（C4-regression fixup） |
+| `static/app.js` `pollProgress` / `showDone` | 显示 `t.total_processed`，按 `t.mode` 切换完成文案 |
+| `static/app.js` `pollRfcProgress` | 同上（之前硬编码 `'0'`） |
+
+---
+
+### 行为兼容性
+
+- **API 响应**：新增字段是**加法**，删除 `updated` 字段是**减法**。如果有外部脚本读 `updated`，会拿不到字段（不会报错，因为 `t.updated` 在 JS 里就是 undefined）。
+- **前端进度条**：显示数字没变（`total_processed` 等价于旧 `total_inserted` 在 batch 视角下的值），只是完成提示文案变了。
+- **C4 行为**：原本的 `delete_conditions=None`（语义：删除全部）保留；只是修了 C4 漏掉的 `""` 漏洞。
+
+---
+
+### 风险与回滚
+
+- **风险 1（文案）**：旧前端读 `t.result.message` 会拿到"merge 处理 N 条..." 而不是 "处理 N 条"，文案不一致但语义更准。
+- **风险 2（`updated` 字段）**：如果有人写了 `result['updated']` 读法，会拿不到。需要 grep 全仓确认。**本次 C6 工作里已 grep `total_updated` 在 db_client / main / app.js 中只剩** init dict 里的 `"total_updated": 0,  # DEPRECATED` 占位，不影响功能。
+- **回滚**：`git revert` 即可，删除 C6 分支即可。
+
+---
+
+### 验证
+
+`_diag_c6.py` 共 60 项断言全部通过：
+- `merge_upsert` 3 路径（happy / empty / 失败）返回的 `mode`、`processed`、`inserted: 0`、`deleted: 0`、**没有 `updated` 字段** ✓
+- `delete_and_insert` 4 路径（happy / empty / 失败 / **C4-regression `delete_conditions=None`**）返回的字段 ✓
+- `main.py` `upload_tasks` 初始化字典包含全部 4 个新字段 ✓
+- `main.py` 3 个完成回调都传了 4 个新字段 ✓
+- `app.js` 含 mode-aware 文案（"替换完成" + "merge 模式"）✓
+
+`_diag_c4.py` 17 项断言重跑仍全过 → C4 没破坏。
+
+---
+
+### 已知未处理项（更新）
+
+C6 已处理。剩余：
+- I1：无单元测试套件（`_diag_c6.py` 已是 60 项断言 + `_diag_c4.py` 17 项，建议沉淀为 `tests/test_db_client.py`）
+- 工作树 untracked 临时文件清理
+
+---
+
+*文档更新：2026-06-07 — 新增 C6 进度计数器语义修复（诚实的 `mode` + `processed` schema、删除撒谎的 `updated` 字段、修复 C4 漏掉的 `delete_conditions=None` regression）。共 1 个新分支 `fix/c6-counter-semantics`*
 
 ---
 
