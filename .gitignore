@@ -8,6 +8,7 @@ venv/
 env/
 .venv/
 ENV/
+.pytest_cache/
 
 # Environment secrets — must NEVER be committed
 .env
@@ -21,12 +22,24 @@ table_configs.json
 scheduled_tasks.json
 sync_logs.json
 dev_rfc.log
+server.log
+
+# RFC 通用模块运行时数据
+rfc_configs.json
+rfc_history.json
+rfc_scheduled_tasks.json
+rfc_execute_cache/
+rfc_exports/
 
 # 日志目录
 scheduled_task_logs/
+rfc_scheduled_task_logs/
 
 # 上传任务状态
 upload_tasks.json
+
+# Claude 自身 session 状态（绝对不要入库）
+.claude/
 
 # macOS
 .DS_Store
