@@ -2278,12 +2278,12 @@ main                                    (7507624 - 初始提交，未合入修�
 ### 已知未处理项
 
 来自 `obra/superpowers` 评审的 Critical / Important 级别问题，**截至 2026-06-05 仍未处理**：
-- I1：无单元测试套件（本轮每修一个 bug 写了**一次性验证脚本**就删了，应沉淀成 `tests/`）
 - 工作树里有大量 untracked 临时文件（`_debug.js` / `_patch.py` / `_extract_ids.py` / `server.log` / `static/__app_check.js` / `static/__vfy.html` 等），应清理或加 `.gitignore`
 
 > C3（API 鉴权）已于 2026-06-07 在 [全站 API 鉴权（C3）](#2026-06-07-全站-api-鉴权c3) 处理。
 > C4（SQL 注入）已于 2026-06-07 在 [DELETE WHERE 参数化（C4）](#2026-06-07-delete-where-参数化c4) 处理。
 > C6（计数器语义）已于 2026-06-07 在 [进度计数器语义修复（C6）](#2026-06-07-进度计数器语义修复c6) 处理。
+> I1（测试套件）已于 2026-06-07 在 [测试套件 + 工作树清理（I1）](#2026-06-07-测试套件--工作树清理i1) 处理。
 
 ---
 
@@ -2748,7 +2748,85 @@ C6 已处理。剩余：
 
 ---
 
-*文档更新：2026-06-07 — 新增 C6 进度计数器语义修复（诚实的 `mode` + `processed` schema、删除撒谎的 `updated` 字段、修复 C4 漏掉的 `delete_conditions=None` regression）。共 1 个新分支 `fix/c6-counter-semantics`*
+## 2026-06-07 测试套件 + 工作树清理（I1）
+
+解决之前 Important 列表里两条：把每轮写的 `_diag_*.py` 一次性脚本沉淀成正经的 pytest 套件，并把工作树里的临时产物清掉（或进 `.gitignore`）。
+
+| 分支 | 范围 |
+|------|------|
+| `chore/i1-tests-and-cleanup` | pytest 套件 + 临时文件清理 + `.gitignore` 扩面 |
+
+---
+
+### 改动总览
+
+#### A. 工作树清理
+- **删除**一次性临时 / debug 文件（无保留价值）：
+  - `slides/`（12 张 slide + compile.js，740K 的 PPTX 生成脚本）
+  - `RFC_CONFIG_DESIGN.md`（功能已实现，文档已被代码取代）
+  - `_debug.js` / `_patch.py` / `_extract_ids.py`
+  - `static/__app_check.js` / `static/__vfy.html`
+  - `_diag_export.py` + `_diag_export.xlsx`（一次性 Excel 导出验证）
+- **`.gitignore` 扩面**：把运行时 / 状态文件加进去，今后 `git status` 不会再列它们：
+  - `.claude/`（Claude session state，绝对不能入库）
+  - `rfc_configs.json` / `rfc_history.json` / `rfc_scheduled_tasks.json`
+  - `rfc_execute_cache/`（166M 缓存）
+  - `rfc_exports/`（用户导出目录）
+  - `rfc_scheduled_task_logs/`
+  - `server.log`（`dev_rfc.log` 早就在 ignore 里）
+  - `.pytest_cache/`
+
+#### B. pytest 套件
+| 文件 | 测试数 | 范围 |
+|------|------|------|
+| `tests/conftest.py` | — | 环境变量预设 + `mock_db` fixture |
+| `tests/test_c3_auth_smoke.py` | 15 | 全站鉴权门（FastAPI TestClient，无 DB / SAP） |
+| `tests/test_c4_sql_injection.py` | 44 | `_build_where_clause` + `_validate_identifier` + `delete_and_insert` 输入校验 |
+| `tests/test_c6_counter_semantics.py` | 17 | merge/replace 计数 schema + state shape + C4-regression fix |
+| `tests/README.md` | — | 用法、布局、mocking 策略 |
+| `tests/__init__.py` | — | 让 pytest 把 `tests/` 当包 |
+
+**合计 76 个测试，无 DB / 无 SAP / 无网络，~6 秒跑完。**
+
+迁移方式：
+- `_diag_c4.py`（17 项）→ `test_c4_sql_injection.py`（44 项；用 `pytest.mark.parametrize` 展开参数化测试覆盖更多边界）
+- `_diag_c6.py`（60 项）→ `test_c6_counter_semantics.py`（17 项；按行为分组而非按字段逐个断言，更易读 + 跑得更快）
+- 新增 `test_c3_auth_smoke.py`（15 项；用 TestClient 把 C3 当年的 5 步 curl 验证沉淀成自动化回归）
+- 删掉原 `_diag_c4.py` / `_diag_c6.py`（已迁到 `tests/`）
+
+#### C. requirements.txt
+新增 `pytest==8.1.1`（项目 Python 已通过 `pip install -r` 装过，下次 `pip install -r requirements.txt` 会自动装上）。
+
+---
+
+### 设计要点
+
+- **C4/C6 测试完全 mock**：用 `DatabaseClient.__new__` + `MagicMock` 构造一个无连接的实例，验证 `cursor.execute` 收到的 SQL 和参数。这避免依赖真实 SQL Server，跑得也快。
+- **C3 测试用 TestClient 走真实 HTTP**：让 cookie + middleware + handler 全跑一遍，验的是整条链路是否工作（不是只验函数返回值）。
+- **TestClient 是 function-scoped**：cookie 不能跨测试泄漏。
+- **conftest.py 设 env vars 在最顶部**：必须在 `import db_client` / `import auth` / `import main` 之前，否则 `auth.py` 拿不到 SESSION_SECRET 会报"UNSAFE"警告，main.py 的 startup 校验会 raise。
+
+---
+
+### 验证
+
+```
+$ pytest
+======================= 76 passed, 2 warnings in 6.00s ========================
+```
+
+warning 是 `app.on_event("startup")` 在新版 FastAPI 里被标 deprecate，不影响功能（`@app.on_event` 仍然能用，FastAPI 团队只是建议迁到 `lifespan` 上下文管理器）。
+
+---
+
+### 已知未处理项（更新）
+
+I1 + 工作树清理 已处理。**Critical / Important 列表清空。** 剩余：
+- （空）—— 后续如发现新问题再补充。
+
+---
+
+*文档更新：2026-06-07 — 新增 I1 测试套件（pytest 76 项覆盖 C3/C4/C6 三个修复）+ 工作树清理（删 6 类临时文件 + 扩 .gitignore）。共 1 个新分支 `chore/i1-tests-and-cleanup`*
 
 ---
 

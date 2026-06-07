@@ -7,6 +7,29 @@
 
 ## [Unreleased] — 2026-06-07
 
+### Added
+
+#### 7. 单元测试套件 + 工作树清理（I1）
+- **分支**：`chore/i1-tests-and-cleanup`
+- **问题**：每修一个 bug 写一份一次性 `_diag_*.py` 验证脚本就丢到工作树里，无沉淀；工作树里堆了 6 类临时文件（`slides/` / `RFC_CONFIG_DESIGN.md` / `_debug.js` / `_patch.py` / `_extract_ids.py` / `static/__app_check.js` / `static/__vfy.html` 等），同时运行时数据（`rfc_configs.json` / `rfc_history.json` / `rfc_scheduled_tasks.json` / `rfc_execute_cache/` 166M / `server.log` 等）出现在 `git status` 里又脏又扰人。
+- **方案**：
+  - 删掉所有一次性临时文件
+  - `.gitignore` 扩面，让运行时数据不显示在 `git status`
+  - 用 pytest 重写并扩 `_diag_c4.py` / `_diag_c6.py`，新增 `test_c3_auth_smoke.py` 端到端验鉴权门
+  - 删掉根目录的 `_diag_*.py`（已迁到 `tests/`）
+- **改动**：
+  - **删文件**（无价值）：`slides/` (740K) / `RFC_CONFIG_DESIGN.md` (20K) / `_debug.js` / `_patch.py` / `_extract_ids.py` / `static/__app_check.js` (76K) / `static/__vfy.html` (28K) / `_diag_export.py` / `_diag_export.xlsx` (76K) / `_diag_c4.py` / `_diag_c6.py`
+  - **`.gitignore` 新增条目**：`.claude/` / `rfc_configs.json` / `rfc_history.json` / `rfc_scheduled_tasks.json` / `rfc_execute_cache/` / `rfc_exports/` / `rfc_scheduled_task_logs/` / `server.log` / `.pytest_cache/`
+  - **`tests/conftest.py`**：在 import 任何 app 模块之前设好 `SESSION_SECRET` / `ADMIN_USERNAME` / `ADMIN_PASSWORD` 等环境变量，并提供 `mock_db` fixture（`DatabaseClient` + MagicMock cursor/conn）
+  - **`tests/test_c3_auth_smoke.py`**：15 项端到端，用 FastAPI `TestClient` 验 login/logout/me/受保护路由 401/跨源 POST 403/同源 POST 通过。`client` fixture 是 function-scoped，cookie 不跨测试泄漏
+  - **`tests/test_c4_sql_injection.py`**：44 项，参数化覆盖 `_build_where_clause` happy path + 注入值（apostrophe / OR / DROP / UNION / SELECT） / `_validate_identifier` 合法 + 非法 / `_ALLOWED_OPS` 白名单 + 黑名单 / `delete_and_insert` 失败传播
+  - **`tests/test_c6_counter_semantics.py`**：17 项，覆盖 `merge_upsert` / `delete_and_insert` 4 路径（happy / empty / 失败 / commit 失败），加上 main.py `upload_tasks` init dict + 完成回调的静态检查
+  - **`tests/README.md`**：用法、布局、mocking 策略
+  - **`tests/__init__.py`**：让 `tests/` 是包
+  - **`requirements.txt`**：新增 `pytest==8.1.1`
+- **验证**：`pytest` 76/76 通过，6 秒跑完，无 DB / 无 SAP / 无网络。
+- **Critical/Important 列表清空**。
+
 ### Fixed
 
 #### 6. 进度计数器语义不清（C6）
