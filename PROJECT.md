@@ -2277,16 +2277,199 @@ main                                    (7507624 - 初始提交，未合入修�
 
 ### 已知未处理项
 
-来自 `obra/superpowers` 评审的 Critical / Important 级别问题，本轮**未处理**：
-- C3：API 无认证（生产部署需加）
+来自 `obra/superpowers` 评审的 Critical / Important 级别问题，**截至 2026-06-05 仍未处理**：
 - C4：`delete_where` 拼接有 SQL 注入风险（应参数化）
 - C6：进度计数器语义不清（`total_inserted` 等）
 - I1：无单元测试套件（本轮每修一个 bug 写了**一次性验证脚本**就删了，应沉淀成 `tests/`）
 - 工作树里有大量 untracked 临时文件（`_debug.js` / `_patch.py` / `_extract_ids.py` / `server.log` / `static/__app_check.js` / `static/__vfy.html` 等），应清理或加 `.gitignore`
 
+> C3（API 鉴权）已于 2026-06-07 在 [全站 API 鉴权（C3）](#2026-06-07-全站-api-鉴权c3) 处理。
+
 ---
 
-*文档更新：2026-06-05 — 三轮修复：凭证安全（.env）、数据持久化（原子 JSON + ALTER 失败传播）、RFC 导出（中文描述）。共 3 个 fix 分支、3 个提交、main 未动*
+## 2026-06-07 全站 API 鉴权（C3）
+
+解决之前 Critical 列表里 "所有 `/api/*` 端点无身份认证" 这条 —— 之前任何能访问 8001 端口的人都能调 `GET /api/clients`（读 SAP 凭证）、`POST /api/sync/upload`（写 SQL Server）、`GET /api/rfc/configs/{id}/execute`（拉 SAP 数据）等。
+
+| 分支 | 范围 |
+|------|------|
+| `fix/c3-api-auth` | 全站 API 鉴权（Cookie Session + 登录页） |
+
+---
+
+### 修复（C3）：Cookie Session + 登录页
+
+**严重程度**：Critical（**未授权访问**）
+
+**症状**：
+- `main.py` 中 ~50 个 `@app.get/post/put/delete` 路由全部裸奔，无任何鉴权
+- `uvicorn` 绑定 `0.0.0.0:8001`，LAN 任何主机都能直接调
+- 风险面：
+  - `GET /api/clients` → 直接拿到所有 SAP 账号密码
+  - `POST /api/sync/upload` → 往 SQL Server 写脏数据
+  - `POST /api/rfc/configs/{id}/execute` → 任意读 SAP 表
+  - `GET /api/query/export` → 导出 Excel 含业务数据
+  - 静态前端 `static/app.js` 也没有登录拦截
+
+**根因**：
+开发阶段定位为"内部工具 + 局域网部署"就省了认证，README 写了句"生产部署建议加 Nginx 基础认证或 JWT"但一直没落地。
+
+**解决方案**（`fix/c3-api-auth`）：
+
+选型 **方案 A**（Cookie Session + 登录页），理由：浏览器为主要入口、需要"开箱即用"、要支持多用户可扩展。详见对话记录。
+
+#### 1. 新增 `auth.py` 模块
+
+`auth.py` 提供：
+- `SessionMiddleware` 安装（cookie 名 `sap_session`，httponly + samesite=lax）
+- 凭证校验：`ADMIN_USERNAME` + `ADMIN_PASSWORD`（从 `.env` 读），启动时 bcrypt 哈希一次存内存
+- 三个端点：`POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/me`
+- 一个 middleware `auth_gate_middleware`：拦所有 `/api/*`（除 `/api/auth/*`），并对 POST/PUT/DELETE/PATCH 做 Origin 同源校验防 CSRF
+
+```python
+# 关键片段
+def verify_credentials(username: str, password: str) -> bool:
+    if not is_configured():
+        return False
+    if not secrets.compare_digest(username.encode(), ADMIN_USERNAME.encode()):
+        bcrypt.checkpw(b"dummy", _ensure_hash())  # 维持时序恒定
+        return False
+    return bcrypt.checkpw(password.encode(), _ensure_hash())
+
+async def auth_gate_middleware(request, call_next):
+    path = request.url.path
+    if _is_public(path):
+        return await call_next(request)
+    # Origin/Referer 同源校验（防 CSRF，samesite=lax 之外加一层）
+    if request.method in ("POST","PUT","DELETE","PATCH") and path.startswith("/api/"):
+        origin = request.headers.get("origin") or request.headers.get("referer") or ""
+        host = request.headers.get("host", "")
+        if host and origin:
+            allowed = (origin.startswith(f"http://{host}") or
+                       origin.startswith(f"https://{host}"))
+            if not allowed:
+                return JSONResponse(status_code=403, content={"detail": "Cross-origin request rejected"})
+    if not request.session.get("user"):
+        return JSONResponse(status_code=401, content={"detail": "Not authenticated"})
+    return await call_next(request)
+```
+
+#### 2. 接入 `main.py`
+
+```python
+import auth
+# ...
+app.middleware("http")(auth.auth_gate_middleware)        # 先 add（内层）
+auth.install_session_middleware(app)                     # 后 add（外层，先读 cookie）
+app.include_router(auth.router)
+
+@app.on_event("startup")
+def on_startup():
+    auth.validate_on_startup()  # 缺 SESSION_SECRET/ADMIN_* 直接 RuntimeError
+    ...
+```
+
+**中间件顺序坑**：Starlette 是"后 add = 外层"。`auth_gate` 必须内层（先 add），`SessionMiddleware` 必须外层（后 add），否则 `request.session` 还没填，gate 读不到东西，要么 500 要么全放行。
+
+#### 3. 前端 `static/login.html`
+
+- 跟主站同一套样式（`#001529 → #1890ff` 渐变背景，#fff 卡片，蓝色主按钮）
+- 表单 POST `/api/auth/login`（JSON）
+- 成功 → `window.location.replace('/')`
+- 失败 → 显示红框错误
+- 页面加载时如果 `GET /api/auth/me` 已 200，自动跳到主页（避免重复登录）
+
+#### 4. 前端 `static/app.js` 鉴权拦截
+
+- IIFE 顶部加**同步 XHR** 调用 `/api/auth/me`：401 立即 `window.location.replace('/login.html')`，保证未登录用户看不到任何主页面内容（无白屏闪烁）
+- 公共 `api()` 函数增强：收到 401 自动跳登录页（处理 cookie 过期场景）
+
+#### 5. `.env.example` 增补
+
+```
+# ─── Web auth (C3 — required) ────────────────────────────────
+SESSION_SECRET=replace_with_at_least_32_random_characters_use_python_secrets_token_urlsafe
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=replace_with_your_login_password
+COOKIE_SECURE=false
+SESSION_MAX_AGE=86400
+```
+
+`SESSION_SECRET` 必须 ≥32 字符，启动时校验；生成命令：
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+#### 6. 依赖
+
+- `bcrypt==4.1.2` — 密码哈希
+- `itsdangerous==2.2.0` — SessionMiddleware 签名
+
+---
+
+### 启动方式
+
+```bash
+# 1. 准备 .env（已有则跳过；注意加新的 auth 段）
+cp .env.example .env
+# 用 secrets 生成 SESSION_SECRET 并写入 .env：
+python -c "import secrets; print('SESSION_SECRET=' + secrets.token_urlsafe(48))" >> .env
+# 编辑 .env 填入 ADMIN_USERNAME / ADMIN_PASSWORD
+
+# 2. 启动
+C:/Users/sweri/AppData/Local/Programs/Python/Python311/python.exe main.py
+```
+
+启动日志中会有一行：
+```
+[C3 auth] Login as 'admin' (cookie secure=False, max_age=86400s)
+```
+
+**缺 SESSION_SECRET / ADMIN_USERNAME / ADMIN_PASSWORD 中任一个** → 启动直接 `RuntimeError` 退出，不会"软启动"。
+
+---
+
+### 验证清单（curl）
+
+| 场景 | 预期 |
+|------|------|
+| `GET /` | 307 → `/static/index.html`（公开） |
+| `GET /login.html` | 307 → `/static/login.html`（公开） |
+| `GET /static/login.html` | 200，HTML 正常 |
+| `GET /api/auth/me`（无 cookie） | 401 |
+| `GET /api/clients`（无 cookie） | 401 |
+| `POST /api/auth/login` 错密码 | 401 + `{"detail":"用户名或密码错误"}` |
+| `POST /api/auth/login` 正确 | 200 + Set-Cookie `sap_session=...` |
+| `GET /api/auth/me`（带 cookie） | 200 + `{"user":"admin",...}` |
+| `GET /api/clients`（带 cookie） | 200（业务正常返回） |
+| `POST /api/auth/logout`（带 cookie） | 200，cookie 清除 |
+| `POST /api/*` 带 `Origin: http://evil.com` | 403（CSRF 防护） |
+| `POST /api/*` 带 `Origin: http://localhost:8001` | 通过（不阻断同源） |
+
+---
+
+### 风险与回滚
+
+- **多用户**：当前只支持单 admin（环境变量）。后续若需多用户，应改读 `users.json`（bcrypt 哈希），不要把多用户密码塞 `.env`。
+- **Cookie 安全性**：
+  - 默认 `samesite="lax"` + `httponly=True`，已可挡掉绝大多数 CSRF / XSS 偷 cookie 场景
+  - 部署到 HTTPS 时务必把 `COOKIE_SECURE=true`，否则 cookie 仍走 HTTP 明文
+- **SessionMiddleware 与 `request.session` 的 cookie 体积**：cookie 默认 4KB 限制。本应用只存 `user` 名 + `login_at` 时间戳，< 200B，无压力。
+- **回滚**：`git revert` 即可，关掉 `fix/c3-api-auth` 分支合并即可。
+
+---
+
+### 已知未处理项（更新）
+
+原列表的 **C3 已处理**。剩余：
+- C4：`delete_where` SQL 注入风险
+- C6：进度计数器语义不清
+- I1：无单元测试套件（建议把本次的 5 个 curl 验证步骤沉淀为 `tests/test_auth.py`）
+- 工作树 untracked 临时文件清理
+
+---
+
+*文档更新：2026-06-07 — 新增 C3 全站 API 鉴权：Cookie Session + 登录页 + 50+ 端点统一拦截，1 个新分支 `fix/c3-api-auth`*
 
 ---
 

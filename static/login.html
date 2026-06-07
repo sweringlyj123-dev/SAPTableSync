@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>登录 — SAPTableSync</title>
+    <link rel="stylesheet" href="/static/styles.css?v=3">
+    <style>
+        html, body { height: 100%; margin: 0; }
+        body {
+            background: linear-gradient(135deg, #001529 0%, #1890ff 100%);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+        }
+        .login-card {
+            background: #fff;
+            border-radius: 8px;
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2);
+            padding: 40px 36px;
+            width: 360px;
+            max-width: 92vw;
+        }
+        .login-logo {
+            text-align: center;
+            margin-bottom: 24px;
+        }
+        .login-logo img { width: 120px; max-width: 100%; }
+        .login-logo h1 {
+            margin: 12px 0 4px;
+            font-size: 20px;
+            color: #001529;
+            font-weight: 600;
+        }
+        .login-logo p {
+            margin: 0;
+            font-size: 12px;
+            color: #8c8c8c;
+        }
+        .login-form .form-row { margin-bottom: 16px; }
+        .login-form .form-row label {
+            display: block;
+            text-align: left;
+            width: 100%;
+            font-size: 13px;
+            color: #595959;
+            margin-bottom: 6px;
+        }
+        .login-form .form-row input {
+            width: 100%;
+            box-sizing: border-box;
+            padding: 10px 12px;
+            font-size: 14px;
+        }
+        .login-form .form-row input:focus {
+            outline: none;
+            border-color: #1890ff;
+            box-shadow: 0 0 0 2px rgba(24, 144, 255, 0.2);
+        }
+        .login-btn {
+            width: 100%;
+            padding: 10px 0;
+            background: #1890ff;
+            color: #fff;
+            border: none;
+            border-radius: 4px;
+            font-size: 15px;
+            cursor: pointer;
+            margin-top: 4px;
+        }
+        .login-btn:hover { background: #40a9ff; }
+        .login-btn:disabled { background: #bae7ff; cursor: not-allowed; }
+        .login-error {
+            background: #fff2f0;
+            border: 1px solid #ffccc7;
+            color: #ff4d4f;
+            padding: 8px 12px;
+            border-radius: 4px;
+            font-size: 13px;
+            margin-bottom: 16px;
+            display: none;
+        }
+        .login-error.show { display: block; }
+        .login-hint {
+            margin-top: 18px;
+            font-size: 12px;
+            color: #8c8c8c;
+            text-align: center;
+        }
+    </style>
+</head>
+<body>
+    <div class="login-card">
+        <div class="login-logo">
+            <img src="/static/LOGO.png" alt="LOGO">
+            <h1>SAPTableSync</h1>
+            <p>SAP 数据同步平台</p>
+        </div>
+
+        <div class="login-error" id="login-error"></div>
+
+        <form class="login-form" id="login-form" autocomplete="on">
+            <div class="form-row">
+                <label for="username">用户名</label>
+                <input type="text" id="username" name="username" autocomplete="username" required autofocus>
+            </div>
+            <div class="form-row">
+                <label for="password">密码</label>
+                <input type="password" id="password" name="password" autocomplete="current-password" required>
+            </div>
+            <button type="submit" class="login-btn" id="login-btn">登 录</button>
+        </form>
+
+        <div class="login-hint">
+            首次登录凭证在项目根目录的 <code>.env</code> 文件中设置
+        </div>
+    </div>
+
+    <script>
+    (function() {
+        var form = document.getElementById('login-form');
+        var errEl = document.getElementById('login-error');
+        var btn = document.getElementById('login-btn');
+
+        function showError(msg) {
+            errEl.textContent = msg;
+            errEl.classList.add('show');
+        }
+        function hideError() {
+            errEl.classList.remove('show');
+            errEl.textContent = '';
+        }
+
+        // If already logged in, skip the form
+        fetch('/api/auth/me', { credentials: 'same-origin' })
+            .then(function(r) { if (r.ok) window.location.replace('/'); });
+
+        form.addEventListener('submit', function(e) {
+            e.preventDefault();
+            hideError();
+            btn.disabled = true;
+            btn.textContent = '登录中…';
+
+            var username = document.getElementById('username').value.trim();
+            var password = document.getElementById('password').value;
+
+            fetch('/api/auth/login', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ username: username, password: password })
+            }).then(function(r) {
+                if (r.ok) {
+                    return r.json().then(function() { window.location.replace('/'); });
+                }
+                return r.json().then(function(d) {
+                    showError((d && d.detail) || ('登录失败 (HTTP ' + r.status + ')'));
+                });
+            }).catch(function() {
+                showError('网络错误，请重试');
+            }).then(function() {
+                btn.disabled = false;
+                btn.textContent = '登 录';
+            });
+        });
+    })();
+    </script>
+</body>
+</html>

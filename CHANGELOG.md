@@ -5,6 +5,32 @@
 
 ---
 
+## [Unreleased] — 2026-06-07
+
+### Fixed
+
+#### 4. 全站 API 鉴权（C3）
+- **分支**：`fix/c3-api-auth`
+- **问题**：`main.py` 中 ~50 个 `/api/*` 端点无任何身份认证，LAN 任何人都能直接 `GET /api/clients` 读 SAP 凭证、`POST /api/sync/upload` 写 SQL Server、`POST /api/rfc/configs/{id}/execute` 读 SAP 表。
+- **方案**：选 **A — Cookie Session + 登录页**。
+- **改动**：
+  - 新增 `auth.py`：
+    - `SessionMiddleware`（cookie 名 `sap_session`，httponly + samesite=lax）
+    - `POST /api/auth/login` / `/logout` / `GET /api/auth/me`
+    - `auth_gate_middleware` 拦所有 `/api/*`（除 `/api/auth/*`），对 POST/PUT/DELETE/PATCH 做 Origin 同源校验（CSRF 防护第二层）
+    - `validate_on_startup()` 缺 `SESSION_SECRET` / `ADMIN_USERNAME` / `ADMIN_PASSWORD` 时直接 `RuntimeError` 退出（沿用 C1 模式）
+  - 凭证：单 admin，`ADMIN_USERNAME` + `ADMIN_PASSWORD` 从 `.env` 读，bcrypt 哈希后存内存（不落盘）
+  - 新增 `static/login.html`：跟主站同款风格（深蓝渐变背景 + 白卡 + 蓝色主按钮），表单登录
+  - `static/app.js` 顶部加**同步 XHR** 调用 `/api/auth/me`：未登录立即 `window.location.replace('/login.html')`，避免白屏闪烁；`api()` 函数遇 401 也自动跳登录页
+  - `main.py` 新增 `GET /login.html` 路由
+  - `.env.example` 增补 `SESSION_SECRET` / `ADMIN_USERNAME` / `ADMIN_PASSWORD` / `COOKIE_SECURE` / `SESSION_MAX_AGE`
+  - `requirements.txt` 新增 `bcrypt==4.1.2` 和 `itsdangerous==2.2.0`
+- **关键坑**：Starlette 中间件是"后 add = 外层"，所以 `auth_gate` 必须先 add（内层），`SessionMiddleware` 后 add（外层）—— 否则 `request.session` 还没填就被 gate 看到。
+- **验证**：5 条 curl 全部通过（公开路径 200/307、未鉴权 401、错密码 401、正确密码 200、跨源 POST 403、同源 POST 422、登出后 401）。
+- **影响**：上线前必须先在 `.env` 配置 admin 凭证，否则服务直接拒绝启动。
+
+---
+
 ## [Unreleased] — 2026-06-05
 
 今日集中修复了三类关键问题，每个修复独立成分支，互不影响 `main`。

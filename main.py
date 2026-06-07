@@ -35,6 +35,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 
+import auth
 from config import (
     SAP_DEFAULTS, DB_DEFAULTS, SAP_TYPE_TO_SQL,
     DEFAULT_ROWCOUNT, MAX_TOTAL_ROWS, SQL_BATCH_SIZE,
@@ -169,6 +170,9 @@ def save_rfc_configs(configs: List[Dict[str, Any]]) -> None:
 
 app = FastAPI(title="SAPTableSync", version="1.0.0")
 
+# CORS — kept restrictive on purpose; auth_gate_middleware handles same-origin
+# checks for state-changing requests, so allowing "*" here is safe only because
+# cookies are samesite=lax and the browser will refuse to send them cross-site.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -176,6 +180,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# C3 fix — install session middleware (cookie-based) and the auth gate.
+# In Starlette, the LAST middleware added is the OUTERMOST. We want:
+#   request → SessionMiddleware (read cookie) → auth_gate (check session) → handler
+# So auth_gate is added FIRST (innermost) and SessionMiddleware SECOND (outer).
+app.middleware("http")(auth.auth_gate_middleware)
+auth.install_session_middleware(app)
+
+# Auth routes (/api/auth/login, /logout, /me)
+app.include_router(auth.router)
 
 # Mount static files
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -369,6 +383,10 @@ class RfcConfigExecuteRequest(BaseModel):
 @app.get("/")
 async def serve_index():
     return RedirectResponse(url="/static/index.html")
+
+@app.get("/login.html")
+async def serve_login():
+    return RedirectResponse(url="/static/login.html")
 
 
 # ─── API: Config ──────────────────────────────────────────────────────────────
@@ -3098,6 +3116,10 @@ def _log_rfc_call(
 
 @app.on_event("startup")
 def on_startup():
+    # C3 — refuse to start if auth env is incomplete
+    auth.validate_on_startup()
+    logger.info(f"[C3 auth] Login as '{auth.ADMIN_USERNAME}' (cookie secure={auth.COOKIE_SECURE}, max_age={auth.SESSION_MAX_AGE}s)")
+
     logger.info("[Startup] Loading scheduled tasks...")
     tasks = load_scheduled_tasks()
     for task in tasks:

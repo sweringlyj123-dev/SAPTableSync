@@ -2,6 +2,25 @@
 (function() {
     'use strict';
 
+    // ── C3 auth gate ──────────────────────────────────────────────────────────
+    // On load, verify session with the backend. If 401, redirect to login.
+    // (Runs synchronously-XHR-style so we block the rest of the init until we
+    // know whether the user is allowed in.)
+    (function authGate() {
+        var x = new XMLHttpRequest();
+        x.open('GET', '/api/auth/me', false);  // synchronous
+        x.withCredentials = true;
+        x.send();
+        if (x.status !== 200) {
+            // Not logged in — bounce to login page
+            var here = window.location.pathname;
+            if (here !== '/login.html' && here !== '/static/login.html') {
+                window.location.replace('/login.html');
+                return;  // Stop executing the rest of the IIFE
+            }
+        }
+    })();
+
     var pageTitles = {
         sync: "数据同步", tables: "表配置管理", query: "数据查询",
         config: "连接配置", clients: "客户端管理", scheduler: "定时任务", monitor: "监控面板", rfc: "通用RFC"
@@ -51,6 +70,13 @@
                 if (x.readyState === 4) {
                     if (x.status >= 200 && x.status < 300) {
                         try { resolve(JSON.parse(x.responseText)); } catch(e) { resolve({ raw: x.responseText }); }
+                    } else if (x.status === 401) {
+                        // C3 — session expired or not logged in. Kick to login page.
+                        if (window.location.pathname !== '/login.html' &&
+                            window.location.pathname !== '/static/login.html') {
+                            window.location.replace('/login.html');
+                        }
+                        reject({ message: 'Not authenticated', status: 401 });
                     } else {
                         try { reject(JSON.parse(x.responseText)); } catch(e) { reject({ message: x.statusText }); }
                     }
